@@ -37,6 +37,7 @@ jobs:
           workspaces: native/desktop
           key: chiikawizator-v5-${{ matrix.arch }}
           cache-on-failure: true
+          cache-workspace-crates: false
       - name: Prepare local interface
         working-directory: native
         run: npm ci && node scripts/bundle-anime.mjs && node scripts/stage-ui.mjs

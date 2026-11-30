@@ -46,7 +46,7 @@ node --input-type=module -e '
 import fs from "node:fs";
 const root="native/verification/";
 for(const name of ["self-test","connection-first","connection-keychain"]){const r=JSON.parse(fs.readFileSync(root+name+".json"));if(!r.ok)throw Error(name+" failed");}
-for(const lang of ["ru","en","ja"]){const r=JSON.parse(fs.readFileSync(root+"gui-"+lang+".json"));if(!r.ready||r.language!==lang)throw Error("Native UI failed: "+lang);}
+for(const lang of ["ru","en","ja"]){const r=JSON.parse(fs.readFileSync(root+"gui-"+lang+".json"));if(!r.ready||r.language!==lang||!r.nativeWindowFitsWorkArea)throw Error("Native UI failed: "+lang);}
 '
 for image in native/desktop/target/release/bundle/dmg/*.dmg; do
   hdiutil verify "$image" >> "$OUT/dmg-verification.txt"

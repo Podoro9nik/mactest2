@@ -15,7 +15,7 @@ export async function runUI({outputDir=path.join(root,'tests','artifacts')}={}){
  const check=async(name,fn)=>{await fn();results.push({name,passed:true});};
  async function open(options={}){
   if(page)await page.close();
-  page=await browser.newPage({viewport:options.android?{width:393,height:851}:{width:1280,height:900},isMobile:!!options.android,hasTouch:!!options.android,reducedMotion:options.reduced?'reduce':'no-preference'});
+  page=await browser.newPage({viewport:options.viewport||(options.android?{width:393,height:851}:{width:1280,height:900}),isMobile:!!options.android,hasTouch:!!options.android,reducedMotion:options.reduced?'reduce':'no-preference'});
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
   await page.addInitScript(({icon,options})=>{
    localStorage.setItem('language',options.lang||'ru');if(options.noMotion)localStorage.setItem('motion','off');
@@ -104,6 +104,29 @@ export async function runUI({outputDir=path.join(root,'tests','artifacts')}={}){
    const calls=await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='generate'));assert.equal(calls.length,1);assert.equal(calls[0].args.request.photos.length,2);assert.equal(calls[0].args.request.fullCreature,true);
    await page.screenshot({path:path.join(outputDir,'android-result.png')});
    for(const lang of ['ru','ja']){await page.locator('#language').selectOption(lang);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);await page.locator('[data-view=settings]').click();await page.screenshot({path:path.join(outputDir,'android-settings-'+lang+'.png')});}
+  });
+  await check('Desktop compact windows keep chrome, form, result and scrolling reachable',async()=>{
+   for(const viewport of [{width:940,height:680},{width:1024,height:720}])for(const lang of ['ru','en','ja']){
+    await open({viewport,lang,noMotion:true});
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.equal(await page.locator('#main').evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+    for(const action of ['minimize','toggleMaximize','close']){
+     const button=page.locator('[data-window='+action+']');const box=await button.boundingBox();
+     assert.ok(box&&box.x>=0&&box.y>=0&&box.x+box.width<=viewport.width&&box.y+box.height<=viewport.height);
+     await button.click();
+    }
+    assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='window_action').map(c=>c.args.action)),['minimize','toggleMaximize','close']);
+    await page.locator('#mode-photo').click();await page.locator('#add-photos').click();await page.locator('details.advanced').click();await page.locator('#add-reference').click();
+    await page.locator('#description').fill('Small window scene');await page.waitForFunction(()=>!document.querySelector('#generate').disabled);
+    await page.locator('#generate').scrollIntoViewIfNeeded();assert.ok(await page.locator('#main').evaluate(el=>el.scrollTop>0));
+    const generate=await page.locator('#generate').boundingBox();assert.ok(generate&&generate.y>=46&&generate.y+generate.height<=viewport.height-30);
+    await page.locator('#generate').click();await page.waitForFunction(()=>!document.querySelector('#result-image').hidden);
+    await page.locator('#export').scrollIntoViewIfNeeded();assert.equal(await page.locator('#export').isEnabled(),true);
+    for(const selector of ['.creation-card','.result-card']){const box=await page.locator(selector).boundingBox();assert.ok(box&&box.x>=0&&box.x+box.width<=viewport.width);}
+    assert.equal(await page.locator('#main').evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+    await page.locator('#main').evaluate(el=>el.scrollTop=0);
+    await page.screenshot({path:path.join(outputDir,`desktop-${viewport.width}x${viewport.height}-${lang}.png`)});
+   }
   });
   const report={ok:true,checks:results.length,results};await writeFile(path.join(outputDir,'report.json'),JSON.stringify(report,null,2));return report;
  }catch(error){await page?.screenshot({path:path.join(outputDir,'failure.png')}).catch(()=>{});await writeFile(path.join(outputDir,'report.json'),JSON.stringify({ok:false,results,error:String(error)},null,2));throw error;}

@@ -1,3 +1,39 @@
+/// Keep the integrated titlebar reachable on small laptop displays and scaled desktops.
+pub fn fit_initial_window(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(Some(monitor)) = window.current_monitor() else {
+            return;
+        };
+        let Ok(size) = window.inner_size() else {
+            return;
+        };
+        let work = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let margin = (12.0 * scale).round() as u32;
+        let width = size
+            .width
+            .min(work.size.width.saturating_sub(2 * margin))
+            .max(1);
+        let height = size
+            .height
+            .min(work.size.height.saturating_sub(2 * margin))
+            .max(1);
+        let minimum = tauri::PhysicalSize::new(
+            ((940.0 * scale) as u32).min(width),
+            ((680.0 * scale) as u32).min(height),
+        );
+        let _ = window.set_min_size(Some(minimum));
+        let _ = window.set_size(tauri::PhysicalSize::new(width, height));
+        let _ = window.set_position(tauri::PhysicalPosition::new(
+            work.position.x + (work.size.width.saturating_sub(width) / 2) as i32,
+            work.position.y + (work.size.height.saturating_sub(height) / 2) as i32,
+        ));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+}
+
 /// Apply real native corner clipping, in addition to the interface's rounded surface.
 /// Maximized windows intentionally fill the work area without clipping.
 pub fn apply(window: &tauri::WebviewWindow) {

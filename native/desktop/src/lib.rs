@@ -208,9 +208,29 @@ fn window_action(action: String, window: tauri::WebviewWindow) -> AppResult<Valu
     Ok(json!({"maximized":window.is_maximized().unwrap_or(false)}))
 }
 #[tauri::command]
-fn ui_ready(report: Value, state: tauri::State<'_, AppState>) -> AppResult<()> {
+fn ui_ready(
+    mut report: Value,
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> AppResult<()> {
     if let Some(path) = &state.smoke_report {
         // This private local test hook is enabled only by --smoke-report in offline mode.
+        if let (Ok(Some(monitor)), Ok(position), Ok(size)) = (
+            window.current_monitor(),
+            window.outer_position(),
+            window.outer_size(),
+        ) {
+            let work = monitor.work_area();
+            report["nativeWindowFitsWorkArea"] = json!(
+                position.x >= work.position.x
+                    && position.y >= work.position.y
+                    && i64::from(position.x) + i64::from(size.width)
+                        <= i64::from(work.position.x) + i64::from(work.size.width)
+                    && i64::from(position.y) + i64::from(size.height)
+                        <= i64::from(work.position.y) + i64::from(work.size.height)
+            );
+            report["nativeSize"] = json!({"width":size.width,"height":size.height});
+        }
         let bytes = serde_json::to_vec_pretty(&report).map_err(|_| "save_failed")?;
         if bytes.len() > 128 * 1024 {
             return Err("invalid_report".into());
@@ -294,6 +314,7 @@ pub fn run() {
                 allowed_inputs: Arc::new(Mutex::new(HashSet::new())),
             });
             if let Some(window) = app.get_webview_window("main") {
+                window_frame::fit_initial_window(&window);
                 window_frame::apply(&window);
                 let window_copy = window.clone();
                 window.on_window_event(move |event| {
