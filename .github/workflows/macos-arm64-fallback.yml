@@ -1,0 +1,77 @@
+name: Chiikawizator 5 ARM fallback
+on:
+  push:
+    branches: ['codex/**']
+    paths: ['.github/workflows/macos-arm64-fallback.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  macos:
+    name: macOS ${{ matrix.arch }} DMG and WebKit verification
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 70
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: native/package-lock.json
+      - name: Pinned Rust
+        run: rustup toolchain install 1.99.1 --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/desktop
+          key: chiikawizator-v5-${{ matrix.arch }}
+          cache-on-failure: true
+          cache-workspace-crates: false
+      - name: Prepare local interface
+        working-directory: native
+        run: npm ci && node scripts/bundle-anime.mjs && node scripts/stage-ui.mjs
+      - name: Load private build credential
+        env:
+          BUILD_KEY: ${{ secrets.CHIIKAWIZATOR_POLZA_KEY }}
+        run: |
+          test -n "$BUILD_KEY" || { echo 'Missing private Polza build secret.'; exit 1; }
+          umask 077
+          printf '%s' "$BUILD_KEY" > "$RUNNER_TEMP/chiikawa-polza.key"
+          echo "CHIIKAWIZATOR_SECRET_FILE=$RUNNER_TEMP/chiikawa-polza.key" >> "$GITHUB_ENV"
+      - name: Shared backend regression tests
+        working-directory: native/desktop
+        run: cargo +1.99.1 test --release --locked --features tauri/custom-protocol -- --test-threads=1
+      - name: Build signed application and DMG
+        working-directory: native/desktop
+        run: ../node_modules/.bin/tauri build --ci --bundles app,dmg
+      - name: Actual macOS WebKit, Keychain and package verification
+        run: bash native/scripts/verify-macos.sh
+      - name: Encrypt personal installers
+        env:
+          CHIIKAWIZATOR_ARTIFACT_KEY: ${{ secrets.CHIIKAWIZATOR_ARTIFACT_KEY }}
+        run: |
+          mkdir -p native/encrypted-artifacts
+          for image in native/desktop/target/release/bundle/dmg/*.dmg; do
+            node native/scripts/artifact-crypto.mjs encrypt "$image" "native/encrypted-artifacts/Chiikawizator_5.0.0_macos-${{ matrix.arch }}.dmg.enc"
+          done
+      - name: Remove temporary private credential
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/chiikawa-polza.key"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Chiikawizator-5.0.0-macOS-${{ matrix.arch }}
+          path: |
+            native/encrypted-artifacts/*.enc
+            native/verification/
+          if-no-files-found: warn
+          retention-days: 7
