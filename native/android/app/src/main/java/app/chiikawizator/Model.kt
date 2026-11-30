@@ -1,124 +1,77 @@
 package app.chiikawizator
 
-import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
+import java.net.URI
 
-const val MODEL = "nano-banana-2.1"
-const val MAX_MCP_BODY_BYTES = 4 * 1024 * 1024
-// Leave room for base64 expansion and the complete JSON-RPC envelope.
-const val MAX_ELYUM_IMAGE_BYTES = 2_900_000
+const val MODEL = "google/gemini-nano-banana-2.1"
+const val MAX_REFERENCE_IMAGE_BYTES = 2_900_000
+const val MAX_IMAGE_BYTES = 35 * 1024 * 1024
 class StudioException(val code: String) : Exception(code)
 
 data class GenerationRequest(
     val description: String, val photo: Boolean = false, val photos: List<String> = emptyList(),
     val customReference: String? = null, val character: String = "own", val background: String = "scene",
     val emotion: String = "scene", val strength: Int = 50, val fullCreature: Boolean = false,
-    val aspectRatio: String = "1:1", val resolution: String = "2K", val creditMode: Boolean = false
+    val aspectRatio: String = "1:1", val resolution: String = "2K", val maxCost: Double? = null
 )
 
 data class StudioJob(
-    val id: String, val status: String = "queued", val genId: String = "", val cost: Double? = null,
+    val id: String, val status: String = "preparing", val genId: String = "", val cost: Double? = null,
     val resultUrl: String? = null, val imagePath: String? = null,
     val createdAt: String = Instant.now().toString(), val description: String = "",
-    val error: String? = null
+    val error: String? = null, val maxCost: Double? = null, val provider: String = "polza"
 ) {
-    fun json() = JSONObject().put("id", id).put("status", status).put("genId", genId)
+    fun json() = JSONObject().put("schema", 5).put("provider", provider).put("id", id).put("status", status).put("genId", genId)
         .put("cost", cost ?: JSONObject.NULL).put("resultUrl", resultUrl ?: JSONObject.NULL)
         .put("imagePath", imagePath ?: JSONObject.NULL).put("createdAt", createdAt)
+        .put("description", description).put("error", error ?: JSONObject.NULL).put("maxCost", maxCost ?: JSONObject.NULL)
+
+    fun uiJson() = JSONObject().put("id", id).put("stage", status).put("remoteId", genId.takeIf { provider == "polza" && it.isNotBlank() } ?: JSONObject.NULL)
+        .put("cost", cost ?: JSONObject.NULL).put("imagePath", imagePath ?: JSONObject.NULL).put("createdAt", createdAt)
         .put("description", description).put("error", error ?: JSONObject.NULL)
 
     companion object {
         fun fromJson(o: JSONObject): StudioJob {
             val id = o.getString("id")
-            if (!isJobId(id)) throw StudioException("invalid_job")
-            return StudioJob(id, o.optString("status", "queued"), o.optString("genId"),
-                number(o, "cost"), o.nullableString("resultUrl"), o.nullableString("imagePath"),
-                o.optString("createdAt", Instant.now().toString()), o.optString("description"), o.nullableString("error"))
+            if (!isJobId(id)) throw StudioException("invalid_job_id")
+            val provider = o.optString("provider", "legacy")
+            val legacy = provider != "polza"
+            val oldStatus = o.optString("status", "preparing")
+            val complete = oldStatus == "completed"
+            return StudioJob(id = id, status = if (legacy && !complete) "failed" else oldStatus,
+                genId = o.optString("genId"), cost = if (legacy) null else number(o, "cost"),
+                resultUrl = if (legacy) null else o.nullableString("resultUrl"),
+                imagePath = if (!legacy || complete) o.nullableString("imagePath") else null,
+                createdAt = o.optString("createdAt", Instant.now().toString()), description = o.optString("description"),
+                error = if (legacy && !complete) "legacy_job" else o.nullableString("error"),
+                maxCost = if (legacy) null else number(o, "maxCost"), provider = provider)
         }
     }
 }
 
 fun JSONObject.nullableString(name: String): String? = if (isNull(name)) null else optString(name).takeIf { it.isNotBlank() }
-fun number(o: JSONObject, name: String): Double? = (o.opt(name) as? Number)?.toDouble()?.takeIf { it.isFinite() && it >= 0 }
-fun isJobId(id: String) = Regex("g_[A-Za-z0-9_-]{6,120}").matches(id)
+fun number(o: JSONObject, name: String): Double? = when (val value = o.opt(name)) {
+    is Number -> value.toDouble()
+    is String -> value.toDoubleOrNull()
+    else -> null
+}?.takeIf { it.isFinite() && it >= 0 }
+fun isJobId(id: String) = Regex("[rg]_[A-Za-z0-9_-]{6,150}").matches(id)
+fun isRemoteId(id: String) = Regex("(?:gen_|aig_)[A-Za-z0-9_-]{1,146}").matches(id)
+
+/** Only public HTTPS download targets; credentials never follow a media URL. */
 fun mediaUrl(raw: String?): String {
-    val value = raw?.let { if (it.startsWith("/media/")) "https://elyum.ai$it" else it } ?: throw StudioException("invalid_response")
-    val uri = runCatching { java.net.URI(value) }.getOrNull()
-    if (uri?.scheme != "https" || uri.host.isNullOrBlank() || uri.userInfo != null) throw StudioException("invalid_response")
+    val value = raw ?: throw StudioException("provider_response")
+    val uri = runCatching { URI(value) }.getOrNull() ?: throw StudioException("provider_response")
+    val host = uri.host?.lowercase() ?: throw StudioException("provider_response")
+    if (uri.scheme != "https" || uri.userInfo != null || uri.port !in setOf(-1, 443) ||
+        !host.contains('.') || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.contains(':'))
+        throw StudioException("provider_response")
+    if (Regex("[0-9.]+").matches(host)) {
+        val parts = host.split('.').mapNotNull { it.toIntOrNull() }
+        if (parts.size != 4 || parts.any { it !in 0..255 } || parts[0] in setOf(0, 10, 127) || parts[0] >= 224 ||
+            (parts[0] == 169 && parts[1] == 254) || (parts[0] == 172 && parts[1] in 16..31) || (parts[0] == 192 && parts[1] == 168))
+            throw StudioException("provider_response")
+    }
     return value
-}
-
-object Protocol {
-    fun result(message: JSONObject, id: Int): JSONObject {
-        if (message.optInt("id", -1) != id || message.has("error")) throw StudioException("invalid_response")
-        return message.optJSONObject("result") ?: throw StudioException("invalid_response")
-    }
-
-    fun toolData(result: JSONObject): JSONObject {
-        var data = result.optJSONObject("structuredContent")
-        if (data == null) {
-            val content = result.optJSONArray("content") ?: JSONArray()
-            for (i in 0 until content.length()) {
-                val item = content.optJSONObject(i) ?: continue
-                if (item.optString("type") == "text") {
-                    data = runCatching { JSONObject(item.getString("text")) }.getOrNull()
-                    if (data != null) break
-                }
-            }
-        }
-        val value = data ?: throw StudioException("invalid_response")
-        if (result.optBoolean("isError") || (value.has("error") && !value.isNull("error"))) {
-            val error = value.optJSONObject("error") ?: value
-            val rawCode = error.optString("code")
-            val code = when (rawCode) {
-                "payload_too_large", "request_too_large", "entity_too_large" -> "upload_too_large"
-                else -> rawCode.takeIf { it in knownErrors } ?: httpError(error.optInt("status", 0))
-            }
-            throw StudioException(code)
-        }
-        return value
-    }
-
-    val knownErrors = setOf("auth", "scope", "browser_only", "key_cap", "maintenance", "renewal_failed", "prompt_too_long", "locked", "insufficient_credits", "content_refused")
-    fun httpError(status: Int) = when (status) {
-        401 -> "auth"; 402 -> "insufficient_credits"; 403 -> "scope"; 404 -> "not_found"; 413 -> "upload_too_large"; 429 -> "rate_limit"; else -> "provider_error"
-    }
-
-    fun task(data: JSONObject, previous: StudioJob): StudioJob {
-        when (data.optString("status")) {
-            "queued", "pending" -> return previous.copy(status = "queued", error = null)
-            "running", "processing" -> return previous.copy(status = "running", error = null)
-            "failed", "error", "canceled", "cancelled" -> return previous.copy(status = "failed", error = "generation_failed")
-            "done", "completed", "succeeded" -> Unit
-            else -> throw StudioException("invalid_response")
-        }
-        val value = data.optJSONObject("result") ?: data
-        val model = value.nullableString("model") ?: data.nullableString("model")
-        if (model != null && model !in setOf(MODEL, "nano-banana-2-1", "nano-banana-2-1-edit")) throw StudioException("wrong_model")
-        val outputs = value.optJSONArray("outputs") ?: value.optJSONArray("images") ?: throw StudioException("invalid_response")
-        if (outputs.length() == 0) throw StudioException("invalid_response")
-        val output = outputs.optJSONObject(0) ?: JSONObject().put("url", outputs.optString(0))
-        val locked = output.optBoolean("locked", value.optBoolean("locked", data.optBoolean("locked", true)))
-        val url = if (locked) output.nullableString("previewUrl") ?: output.nullableString("url") else output.nullableString("url")
-        val status = if (locked) "preview" else "completed"
-        return previous.copy(status = status,
-            genId = value.nullableString("genId") ?: data.nullableString("genId") ?: previous.genId,
-            cost = number(output, "credits") ?: number(value, "unlockCredits") ?: number(data, "unlockCredits") ?: number(value, "credits"),
-            resultUrl = mediaUrl(url), imagePath = if (previous.status == status) previous.imagePath else null, error = null)
-    }
-}
-
-object KeepPolicy {
-    /** Called after a fresh server read and before the single irreversible keep call. */
-    fun check(confirmed: StudioJob, current: StudioJob) {
-        if (current.id != confirmed.id) throw StudioException("invalid_job")
-        if (current.status == "completed") return
-        if (confirmed.status != "preview" || current.status != "preview") throw StudioException("preview_required")
-        if (!Regex("g_[a-f0-9]+").matches(current.genId)) throw StudioException("invalid_job")
-        val old = confirmed.cost ?: throw StudioException("unknown_price")
-        val now = current.cost ?: throw StudioException("unknown_price")
-        if (!old.isFinite() || !now.isFinite() || old < 0 || now < 0) throw StudioException("unknown_price")
-        if (old != now || current.genId != confirmed.genId) throw StudioException("price_changed")
-    }
 }

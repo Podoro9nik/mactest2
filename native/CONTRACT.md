@@ -1,26 +1,24 @@
-# Native app implementation contract
+# Chiikawizator 5 interface contract
 
-Desktop: Tauri 2, Rust commands, static HTML/CSS/ES module UI in `native/ui`. Android: Kotlin/Compose in `native/android`. Shared assets in `native/shared/assets`. No Python or VPS runtime.
+Desktop: Rust/Tauri 2 and local WebView. Android: Kotlin and a local Android WebView. Both use native/ui with bundled Anime.js 4.5, three languages and Chiikawa fonts. No Python or VPS runtime. The only generation provider is Polza.ai, model google/gemini-nano-banana-2.1.
 
-Frontend calls `window.__TAURI__.core.invoke`. Commands return JSON objects or reject with a short error code/message. All Rust types use camelCase JSON fields.
+The interface calls a native bridge. Desktop uses Tauri invoke/events; Android uses an origin-restricted web-message bridge with request IDs. Native implementations return camelCase JSON and short, localized error codes. API credentials never cross this boundary.
 
-- `app_info()` -> `{version, outputDir, hasEmbeddedKey, codexAvailable}`
-- `account()` -> provider account JSON
-- `generate({request})` -> Job (submit + return; frontend polls separately). Request: `{provider:'elyum'|'codex', mode:'text'|'photo', description, photos:[dataURL], customReference:dataURL|null, character:'own'|'chiikawa'|'hachiware'|'usagi'|'trio', background:'scene'|'white'|'meadow'|'room'|'sticker', emotion:'scene'|'happy'|'shy'|'tears'|'surprised', strength:50, fullCreature:false, aspectRatio:'1:1', resolution:'2K', creditMode:false, cleanCodex:true}`.
-- `get_job({jobId})` -> Job; polls server once, downloads preview/original when available. Never keeps/charges automatically.
-- `keep_original({jobId, confirmedCost})` -> Job; only user click calls this, passing the displayed price. Refresh status before keep, unknown/changed price guarded, never retry a write automatically. Completed job can retry download without repaying.
-- `restore_job({jobId})` -> Job; imports an Elyum g_* task ID after an interrupted request. Never purchases a preview.
-- `list_jobs()` -> Job[] from local persisted state.
-- `export_image({jobId})` -> saved path or null; native save dialog for original or clearly named preview.
-- `codex_account()` -> JSON `{authenticated, plan?}`
-- `codex_login()` -> `{authUrl?, message?}` starts official sign-in; open URL using native browser. Must preserve login state until callback completes.
+- app_info() returns version, outputDir, hasConfiguredKey, offline, modelName, model.
+- account() returns balance and currency RUB; the amount is the available balance, including reservations.
+- quote({request}) returns credits, currency RUB, model. The credits property is retained for compatibility; its value is rubles.
+- generate({request}) returns Job after polling, with job-progress events during work. The paid submission is sent once. Request: mode (text/photo), description, photos (native selection IDs), customReference, character, background, emotion, strength, fullCreature, aspectRatio, resolution, maxCost.
+- resume_job({jobId}), restore_job({jobId}) return Job through read-only status/download operations. They never replay a paid submission.
+- list_jobs() returns Job[].
+- image_data({jobId}) returns the local original as a data URL.
+- pick_images({multiple}) returns [{path, thumbnail}]; native selection identifiers are approved before generation. Up to eight photos are combined in one scene, with an optional supplementary reference.
+- save_image({jobId}) returns boolean; desktop save dialog or Android gallery export.
+- Desktop only: window_action({action}) and window-state event manage the custom titlebar.
 
-Job: `{id, provider, status:'queued'|'running'|'preview'|'completed'|'failed', imageUrl?:dataURL, imagePath?:string, cost?:number, error?:string, createdAt:string, description?:string}`. Persistence stores provider IDs needed for keep and output paths. Data URLs at boundary so WebView file access not broadly granted. Image content not persisted in job JSON unnecessarily.
+Job: id, description, createdAt, stage, remoteId, cost, imagePath, error. Intermediate native Android storage fields are adapted at the bridge. Completed images remain local; image bytes are not retained in job JSON. Old completed images remain readable. Unfinished legacy-provider tasks are explicitly stopped, not submitted to Polza, and old credit prices are not displayed as rubles.
 
-Frontend language switch ru/en/ja stored in localStorage; all controls and status messages localized. Backend error codes localized by frontend. Code/prompt semantics port from root prompts.py, official references bundled. Multiple photos (1–8) combine in one scene. Classic transformation default; full-creature separate. Credit charge only after preview visible and explicit confirmation of price.
+The generation price comes from the live model catalog. Pin the quoted provider, disallow fallback, and send server-side maximum prices. Persist submission intent before POST. An ambiguous timeout/response is submit_uncertain, never an automatic retry. Poll known IDs using GET; accept bounded HTTPS image URLs or inline base64 and normalize originals to PNG. Downloads use a client without authorization. There is no preview purchase/unlock flow.
 
-Elyum uploads: each normalized image is at most 2,900,000 bytes, and the entire serialized JSON-RPC upload body is checked against 4 MiB including base64 and the envelope. Large images use bounded JPEG encoding; desktop keeps small PNG references lossless. Codex image preparation is separate. `upload_too_large`, `upload_failed` and `upload_response` describe failures before generation starts. Every reference must upload successfully before `elyum_make_image`; failed writes are never replayed automatically.
+The native backend owns input validation, image normalization, persistence, network calls and export. UI tests mock generation. Live checks must be read-only unless explicitly performing a user-requested generation. Offline native smoke tests use separate test data.
 
-Token supplied by root from local .env at build as `CHIIKAWA_EMBEDDED_MCP_KEY`. Never hardcode credentials in source, logs or workflow YAML. User authorized embedding in delivered binaries. MCP endpoint fixed https://elyum.ai/mcp. Official Codex desktop provider must remain; Android has Elyum only because official Codex app-server is desktop-only.
-
-Ownership: backend agent `native/desktop` and Rust tests; design agent `native/ui`, shared assets, `.hallmark`, icon assets; Android agent `native/android`; root build scripts/workflows/documentation/legacy Gradio restore. Communicate contract changes before editing other ownership.
+Personal build credentials are provisioned outside Git, embedded as authenticated ciphertext and cached through Windows DPAPI, macOS Keychain or Android Keystore. Embedding is not a guarantee against reverse engineering. Public CI uploads only encrypted personal installers.

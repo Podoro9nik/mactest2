@@ -10,7 +10,7 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /** Prepare reference bytes before any request is sent. Original files are never changed. */
-internal object ElyumImages {
+internal object PolzaImages {
     fun fromBytes(bytes: ByteArray): ByteArray = prepare(ImageDecoder.createSource(ByteBuffer.wrap(bytes)))
 
     fun prepare(source: ImageDecoder.Source): ByteArray {
@@ -31,7 +31,7 @@ internal object ElyumImages {
                 for (quality in intArrayOf(92, 85)) {
                     val encoded = ByteArrayOutputStream()
                     if (!flat.compress(Bitmap.CompressFormat.JPEG, quality, encoded)) throw StudioException("invalid_image")
-                    if (encoded.size() <= MAX_ELYUM_IMAGE_BYTES) return encoded.toByteArray()
+                    if (encoded.size() <= MAX_REFERENCE_IMAGE_BYTES) return encoded.toByteArray()
                 }
                 val width = flat.width * 3 / 4
                 val height = flat.height * 3 / 4
@@ -43,3 +43,4 @@ internal object ElyumImages {
         } finally { flat.recycle() }
     }
 }
+

@@ -7,7 +7,19 @@ object Prompts {
         "chiikawa" to "Chiikawa: white round creature, small rounded ears, shy gentle expression, pink cheeks, tiny paws.",
         "hachiware" to "Hachiware: white creature with blue split forehead marking and blue triangular ears, optimistic expression, tiny paws.",
         "usagi" to "Usagi: pale cream-yellow creature with long upright rounded bunny-like ears, lively playful expression, tiny paws.",
-        "trio" to "Include the three friends Chiikawa, Hachiware and Usagi, faithfully following their distinct reference designs.")
+        "trio" to "Include the three friends Chiikawa, Hachiware and Usagi, faithfully following their distinct reference designs.",
+        "momonga" to "Momonga: white flying squirrel, round ears with pale blue interiors, enormous fluffy pale blue tail curled behind the body, tiny paws and mischievous face. Follow the attached Momonga design exactly.",
+        "rakko" to "Rakko: pale cream sea otter, tiny rounded dark ears, star-shaped scar above the eye, white scarf and cape, little sword. Follow the attached Rakko design exactly.",
+        "kurimanju" to "Kurimanju: pale cream round creature, brown chestnut cap marking, tiny rounded ears, rounded pink nose and gentle face. Follow the attached Kurimanju design exactly.",
+        "shisa" to "Shisa: pale cream Okinawan guardian-lion creature, orange curled brows, orange mane tufts and curled tail, small pointed ears and tiny paws. Follow the attached Shisa design exactly.",
+        "furuhonya" to "Furuhonya: pale pink round creature, tall pink-lined rounded ears, deeper pink forehead stripe, gentle closed-eye smile and pink cheeks. Follow the attached Furuhonya design exactly.")
+    val characterIds = listOf("chiikawa", "hachiware", "usagi", "momonga", "rakko", "kurimanju", "shisa", "furuhonya")
+
+    fun asset(character: String) = when (character) {
+        "own", "trio" -> "trio-fullbody.png"
+        "chiikawa", "hachiware", "usagi" -> "$character.png"
+        else -> "$character.webp"
+    }
     private val backgrounds = mapOf("scene" to "Keep the requested setting, redraw it with sparse flat pastel shapes and simple linework.",
         "white" to "Plain white background with generous empty space.", "meadow" to "A sparse soft mint meadow, a few tiny flowers and a pale blue sky.",
         "room" to "A simple cozy pastel room, small rounded furniture, minimal decorative details.",
@@ -18,14 +30,16 @@ object Prompts {
     fun references(character: String, photoCount: Int, custom: Boolean): List<String> {
         val selected = when (character) {
             "chiikawa", "hachiware", "usagi" -> listOf("$character.png")
+            "momonga", "rakko", "kurimanju", "shisa", "furuhonya" -> listOf("$character.webp")
             else -> listOf("chiikawa.png", "hachiware.png", "usagi.png")
         }
         return if (photoCount + selected.size + (if (custom) 1 else 0) > 10) listOf("trio-fullbody.png") else selected
     }
 
     fun build(r: GenerationRequest): String {
-        if (r.strength !in 0..100 || r.character !in characters || r.background !in backgrounds || r.emotion !in emotions) throw StudioException("invalid_request")
-        if (r.aspectRatio !in setOf("1:1", "3:4", "4:3", "9:16", "16:9") || r.resolution !in setOf("1K", "2K", "4K")) throw StudioException("invalid_request")
+        if (r.description.length > 1200) throw StudioException("prompt_too_long")
+        if (r.strength !in 0..100 || r.character !in characters || r.background !in backgrounds || r.emotion !in emotions) throw StudioException("invalid_settings")
+        if (r.aspectRatio !in setOf("1:1", "3:4", "4:3", "9:16", "16:9") || r.resolution !in setOf("1K", "2K", "4K")) throw StudioException("invalid_settings")
         if (r.photo && r.photos.size !in 1..8) throw StudioException("photos_required")
         if (!r.photo && r.description.trim().length < 3) throw StudioException("description_required")
         val parts = mutableListOf(STYLE)
@@ -50,6 +64,6 @@ object Prompts {
         parts += backgrounds.getValue(r.background)
         parts += emotions.getValue(r.emotion)
         parts += "Scene / additional instructions: " + r.description.trim().ifEmpty { "A gentle everyday moment." }
-        return parts.joinToString("\n").also { if (it.length > 4096) throw StudioException("prompt_too_long") }
+        return parts.joinToString("\n").also { if (it.length > 20_000) throw StudioException("prompt_too_long") }
     }
 }

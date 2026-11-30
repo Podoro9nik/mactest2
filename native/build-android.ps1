@@ -1,11 +1,16 @@
-param([switch]$SkipTests)
+param([switch]$SkipTests, [switch]$BuildInstrumentation, [string]$SecretFile)
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if (-not $env:CHIIKAWA_EMBEDDED_MCP_KEY) {
-    $keyLine = Get-Content -LiteralPath (Join-Path $repoRoot '.env') | Where-Object { $_ -match '^ELYUM_MCP_KEY=' } | Select-Object -First 1
-    if ($keyLine) { $env:CHIIKAWA_EMBEDDED_MCP_KEY = $keyLine.Substring(14).Trim().Trim('"').Trim("'") }
-}
-if (-not $env:CHIIKAWA_EMBEDDED_MCP_KEY) { throw 'Set CHIIKAWA_EMBEDDED_MCP_KEY first.' }
+if (-not $SecretFile) { $SecretFile = Join-Path $env:LOCALAPPDATA 'ChiikawizatorBuild/polza.dpapi' }
+if (-not (Test-Path -LiteralPath $SecretFile)) { throw 'Configure the private Polza build credential first.' }
+$env:CHIIKAWIZATOR_SECRET_FILE = $SecretFile
+$env:CHIIKAWIZATOR_ANDROID_CREDENTIAL_FILE = Join-Path $env:LOCALAPPDATA 'ChiikawizatorBuild/android-polza-encrypted.json'
+& node (Join-Path $PSScriptRoot 'scripts/android-credential.mjs')
+if ($LASTEXITCODE -ne 0) { throw 'Android credential preparation failed' }
+& node (Join-Path $PSScriptRoot 'scripts/bundle-anime.mjs')
+if ($LASTEXITCODE -ne 0) { throw 'Animation asset staging failed' }
+& node (Join-Path $PSScriptRoot 'scripts/stage-ui.mjs')
+if ($LASTEXITCODE -ne 0) { throw 'Interface staging failed' }
 $signingFile = Join-Path $repoRoot 'build/android-signing.secret.json'
 if (Test-Path -LiteralPath $signingFile) {
     $signing = Get-Content -LiteralPath $signingFile -Raw | ConvertFrom-Json
@@ -24,4 +29,8 @@ try {
     }
     & .\gradlew.bat assembleRelease --console=plain
     if ($LASTEXITCODE -ne 0) { throw 'Android build failed' }
+    if ($BuildInstrumentation) {
+        & .\gradlew.bat -PchiikawaTestBuildType=release assembleReleaseAndroidTest --console=plain
+        if ($LASTEXITCODE -ne 0) { throw 'Android release instrumentation build failed' }
+    }
 } finally { Pop-Location }
