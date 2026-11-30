@@ -8,8 +8,15 @@ OUT="$ROOT/native/verification"
 mkdir -p "$OUT"
 "$BIN" --self-test > "$OUT/self-test.json"
 # Both runs are read-only: the second validates retrieval from the macOS Keychain.
-"$BIN" --check-connection > "$OUT/connection-first.json"
-"$BIN" --check-connection > "$OUT/connection-keychain.json"
+for check in first keychain; do
+  # Reports uploaded from public CI must not disclose the personal account balance.
+  "$BIN" --check-connection | node --input-type=module -e '
+    let data=""; for await(const part of process.stdin)data+=part;
+    const r=JSON.parse(data);
+    if(!r.ok||!Number.isFinite(r.available)||r.currency!=="RUB")process.exit(1);
+    console.log(JSON.stringify({ok:true,currency:r.currency,quoteModel:r.quote.model,balanceValidated:true}));
+  ' > "$OUT/connection-$check.json"
+done
 codesign --verify --deep --strict --verbose=2 "$APP" 2> "$OUT/codesign.txt"
 for language in ru en ja; do
   report="$OUT/gui-$language.json"
