@@ -9,7 +9,7 @@ const build=await realpath(join(root,'build'));
 await mkdir(target,{recursive:true});
 const relTarget=relative(build,await realpath(target));
 if(!relTarget||relTarget.startsWith('..')||isAbsolute(relTarget))throw Error('Staging must remain below workspace/build.');
-const excluded=new Set(['node_modules','target','build','.git','.gradle','.kotlin','.idea','verification','encrypted-artifacts','ui-dist','artifacts','vendor']);
+const excluded=new Set(['node_modules','target','build','.git','.gradle','.kotlin','.idea','__pycache__','verification','encrypted-artifacts','ui-dist','artifacts','vendor']);
 const files=[];
 async function visit(directory){for(const item of await readdir(directory,{withFileTypes:true})){
  const source=join(directory,item.name),rel=relative(root,source).replaceAll('\\','/');
@@ -19,7 +19,7 @@ async function visit(directory){for(const item of await readdir(directory,{withF
 }}
 for(const path of ['native/desktop','native/ui','native/shared','native/scripts','rune-app/src/backend','rune-app/assets/characters'])await visit(join(root,path));
 if(withAndroid)await visit(join(root,'native/android'));
-for(const rel of ['native/package.json','native/package-lock.json','native/README.md','native/CHANGELOG.md','native/CONTRACT.md','native/build-windows.ps1',...(withAndroid?['native/build-android.ps1']:[]),'rune-app/src/credentials.rs','.github/workflows/native-build.yml','.gitignore']){
+for(const rel of ['native/package.json','native/package-lock.json','native/README.md','native/CHANGELOG.md','native/CONTRACT.md','native/build-windows.ps1',...(withAndroid?['native/build-android.ps1']:[]),'rune-app/src/credentials.rs','.github/workflows/native-build.yml','.github/workflows/macos-arm64-fallback.yml','.gitignore']){
  try{await lstat(join(root,rel));files.push({source:join(root,rel),rel});}catch(error){if(error.code!=='ENOENT')throw error;}
 }
 for(const file of files){file.bytes=await readFile(file.source);if(/pza_[A-Za-z0-9]{28,}|(?:ek_mcp_|ek_live_)[A-Za-z0-9_-]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/.test(file.bytes.toString('utf8')))throw Error('Credential-like string in '+file.rel);}

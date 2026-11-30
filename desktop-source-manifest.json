@@ -1,6 +1,7 @@
 {
   "version": "5.0.0",
   "files": [
+    ".github/workflows/macos-arm64-fallback.yml",
     ".github/workflows/native-build.yml",
     ".gitignore",
     "native/CHANGELOG.md",
@@ -135,6 +136,7 @@
     "native/scripts/test-ui-v5.mjs",
     "native/scripts/test-ui.mjs",
     "native/scripts/verify-android-release.py",
+    "native/scripts/verify-macos-release.py",
     "native/scripts/verify-macos.sh",
     "native/shared/assets/ChiikawaKawaii-Regular.ttf",
     "native/shared/assets/FONT-NOTICE.md",
