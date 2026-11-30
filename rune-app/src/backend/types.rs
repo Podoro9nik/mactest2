@@ -124,9 +124,12 @@ pub struct Job {
 
 pub type Progress = Job;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Quote {
+    /// Kept as `credits` in the IPC contract for compatibility; the unit is RUB.
     pub credits: f64,
+    pub currency: &'static str,
+    pub model: &'static str,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -176,6 +179,8 @@ pub(crate) enum WorkState {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Record {
     pub schema: u8,
+    #[serde(default = "legacy_provider")]
+    pub provider: String,
     pub id: String,
     pub description: String,
     pub created_at: String,
@@ -203,46 +208,38 @@ impl Record {
             id: self.id.clone(),
             description: self.description.clone(),
             created_at: self.created_at.clone(),
-            stage: if self.last_error.is_some() {
+            stage: if self.last_error.is_some()
+                || (self.provider != "polza" && stage != Stage::Completed)
+            {
                 Stage::Failed
             } else {
                 stage
             },
             remote_id: remote.map(|r| r.job_id.clone()),
-            cost: remote.and_then(|r| r.cost),
+            // Old provider credits cannot be displayed as RUB after migration.
+            cost: if self.provider == "polza" {
+                remote.and_then(|r| r.cost)
+            } else {
+                None
+            },
             image_path: path,
-            error: state_error.or_else(|| self.last_error.clone()),
+            error: if self.provider != "polza" && stage != Stage::Completed {
+                Some("legacy_job".into())
+            } else {
+                state_error.or_else(|| self.last_error.clone())
+            },
         }
     }
 }
 
 pub(crate) fn valid_remote_id(id: &str) -> bool {
-    id.starts_with("g_")
-        && (3..=150).contains(&id.len())
-        && id[2..]
+    (id.starts_with("gen_") || id.starts_with("aig_"))
+        && (5..=150).contains(&id.len())
+        && id[4..]
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-pub(crate) fn check_keep(task: &RemoteTask, cap: f64) -> AppResult<bool> {
-    if task.status == "completed" {
-        return Ok(false);
-    }
-    if task.status != "preview" {
-        return Err("result_not_ready".into());
-    }
-    if !task.gen_id.as_ref().is_some_and(|id| valid_remote_id(id)) {
-        return Err("result_not_ready".into());
-    }
-    let price = task
-        .cost
-        .filter(|c| c.is_finite() && *c >= 0.0)
-        .ok_or("unknown_price")?;
-    if !cap.is_finite() || cap < 0.0 {
-        return Err("unknown_price".into());
-    }
-    if price > cap + 0.000001 {
-        return Err("price_changed".into());
-    }
-    Ok(true)
+fn legacy_provider() -> String {
+    "legacy".into()
 }

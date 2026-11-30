@@ -1,15 +1,19 @@
 {
   "name": "chiikawizator-native",
-  "version": "3.0.1",
+  "version": "5.0.0",
   "private": true,
   "scripts": {
-    "desktop:dev": "cd desktop && tauri dev",
-    "desktop:build": "cd desktop && tauri build",
+    "desktop:dev": "node scripts/bundle-anime.mjs && node scripts/stage-ui.mjs && cd desktop && tauri dev",
+    "desktop:build": "node scripts/bundle-anime.mjs && node scripts/stage-ui.mjs && cd desktop && tauri build",
     "desktop:test": "cd desktop && cargo test",
-    "icons": "tauri icon shared/assets/icon-1024.png --output desktop/icons"
+    "icons": "tauri icon shared/assets/icon-1024.png --output desktop/icons",
+    "ui:test": "node scripts/test-ui-v5.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.0",
     "@tauri-apps/cli": "^2.0.0"
+  },
+  "dependencies": {
+    "animejs": "4.5.0"
   }
 }

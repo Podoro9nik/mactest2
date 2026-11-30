@@ -5,6 +5,7 @@ mod store;
 mod types;
 
 pub use prompts::reference_bytes;
+pub use protocol::MODEL;
 pub use types::{AppResult, CHARACTER_IDS, GenerateRequest, Job, Progress, Quote, Stage};
 
 use std::{
@@ -13,7 +14,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use types::{Consent, Record, RemoteTask, WorkState, check_keep, valid_remote_id};
+use types::{Consent, Record, RemoteTask, WorkState, valid_remote_id};
 
 /// Decode a bounded local file on the worker and return an orientation-correct
 /// PNG of at most 240 pixels per side. Small images retain their original size.
@@ -37,10 +38,10 @@ impl Engine {
     }
 
     pub fn has_embedded_key() -> bool {
-        !protocol::configured_key().is_empty()
+        crate::credentials::has_configured_key()
     }
 
-    /// Read the current available credits. A missing balance is an error, not zero.
+    /// Current spendable balance in RUB. A missing balance is an error, not zero.
     pub fn balance(&self) -> AppResult<f64> {
         protocol::RemoteClient::new()?.balance()
     }
@@ -65,9 +66,13 @@ impl Engine {
             request.description = "A gentle everyday moment.".into();
         }
         request.validate()?;
-        let (prompt, count) = prompts::quote_input(&request)?;
+        prompts::quote_input(&request)?;
         Ok(Quote {
-            credits: protocol::RemoteClient::new()?.quote(&prompt, count, &request.resolution)?,
+            credits: protocol::RemoteClient::new()?
+                .quote(&request.resolution)?
+                .rub,
+            currency: "RUB",
+            model: protocol::MODEL,
         })
     }
 
@@ -85,9 +90,16 @@ impl Engine {
             .max_cost
             .filter(|v| v.is_finite() && *v >= 0.0)
             .ok_or("unknown_price")?;
+        // Validate prompt and current fixed price before persisting a paid intent.
+        prompts::quote_input(request)?;
         let mut provider = protocol::RemoteClient::new()?;
+        let price = provider.quote(&request.resolution)?;
+        if price.rub > max_cost + 0.000001 {
+            return Err("price_changed".into());
+        }
         let mut record = Record {
-            schema: 4,
+            schema: 5,
+            provider: "polza".into(),
             id: format!("r_{}", uuid::Uuid::new_v4()),
             description: request.description.clone(),
             created_at: chrono::Utc::now().to_rfc3339(),
@@ -121,12 +133,18 @@ impl Engine {
             &references,
             &request.aspect_ratio,
             &request.resolution,
-            true,
             &client_ref,
             max_cost,
+            &price,
         ) {
             Ok(remote) => record.state = WorkState::Submitted { remote },
             Err(error) => {
+                if error != "submit_uncertain" {
+                    record.state = WorkState::Failed {
+                        code: error.clone(),
+                        remote: None,
+                    };
+                }
                 record.last_error = Some(error.clone());
                 self.store.save(&record)?;
                 progress(record.public());
@@ -160,7 +178,8 @@ impl Engine {
             record
         } else {
             Record {
-                schema: 4,
+                schema: 5,
+                provider: "polza".into(),
                 id: format!("r_{}", uuid::Uuid::new_v4()),
                 description: String::new(),
                 created_at: chrono::Utc::now().to_rfc3339(),
@@ -208,6 +227,11 @@ impl Engine {
         provider: &mut impl Provider,
         progress: &mut impl FnMut(Progress),
     ) -> AppResult<Job> {
+        // Preserve old local originals, but never send a legacy provider ID or
+        // replay its pending operation through the replacement service.
+        if record.provider != "polza" && !matches!(&record.state, WorkState::Complete { .. }) {
+            return Err("legacy_job".into());
+        }
         record.last_error = None;
         let result = self.drive(record, provider, progress);
         if let Err(error) = &result {
@@ -249,8 +273,8 @@ impl Engine {
                     self.store.save(record)?;
                     match remote.status.as_str() {
                         "queued" | "running" => {
-                            // The service wait usually blocks. Bound fast queued replies as well.
-                            std::thread::sleep(Duration::from_millis(300));
+                            // Polza recommends status reads every 3–5 seconds.
+                            std::thread::sleep(Duration::from_secs(3));
                         }
                         "failed" => {
                             record.state = WorkState::Failed {
@@ -264,37 +288,11 @@ impl Engine {
                             record.state = WorkState::Unlocked { remote };
                             self.store.save(record)?;
                         }
-                        "preview" => {
-                            let Consent::Automatic { max_cost } = record.consent else {
-                                return Err("original_locked".into());
-                            };
-                            check_keep(&remote, max_cost)?;
-                            // Durable intent BEFORE the paid call: a crash can never cause its replay.
-                            record.state = WorkState::Unlocking {
-                                remote: remote.clone(),
-                            };
-                            self.store.save(record)?;
-                            progress(record.public());
-                            let unlocked = provider.keep(&remote, max_cost)?;
-                            if unlocked.status != "completed" {
-                                return Err("keep_uncertain".into());
-                            }
-                            record.state = WorkState::Unlocked { remote: unlocked };
-                            self.store.save(record)?;
-                        }
                         _ => return Err("provider_response".into()),
                     }
                 }
-                WorkState::Unlocking { remote } => {
-                    // Only a read is allowed after a previous unlock attempt, even after a restart.
-                    let latest = provider.status(&remote)?;
-                    if latest.status != "completed" {
-                        return Err("keep_uncertain".into());
-                    }
-                    record.state = WorkState::Unlocked { remote: latest };
-                    self.store.save(record)?;
-                }
-                WorkState::Unlocked { remote } => {
+                WorkState::Unlocking { .. } => return Err("legacy_job".into()),
+                WorkState::Unlocked { mut remote } => {
                     if remote.status != "completed" {
                         return Err("original_locked".into());
                     }
@@ -307,6 +305,15 @@ impl Engine {
                         .join("outputs")
                         .join(format!("chiikawa_{}.png", record.id));
                     store::atomic_write(&path, &bytes)?;
+                    // The original is durable now: avoid retaining a second
+                    // multi-megabyte base64 copy in every history record.
+                    if remote
+                        .url
+                        .as_ref()
+                        .is_some_and(|url| url.starts_with("data:"))
+                    {
+                        remote.url = None;
+                    }
                     record.state = WorkState::Complete {
                         remote: Some(remote),
                         path,
@@ -320,7 +327,13 @@ impl Engine {
                         progress(record.public());
                         return Ok(record.public());
                     }
-                    let remote = remote.ok_or("download_failed")?;
+                    if record.provider != "polza" {
+                        return Err("legacy_job".into());
+                    }
+                    let mut remote = remote.ok_or("download_failed")?;
+                    if remote.url.is_none() {
+                        remote = provider.status(&remote)?;
+                    }
                     if remote.status != "completed" {
                         return Err("original_locked".into());
                     }
@@ -334,16 +347,12 @@ impl Engine {
 
 trait Provider {
     fn status(&mut self, task: &RemoteTask) -> AppResult<RemoteTask>;
-    fn keep(&mut self, task: &RemoteTask, cap: f64) -> AppResult<RemoteTask>;
     fn download(&mut self, url: &str) -> AppResult<Vec<u8>>;
 }
 
 impl Provider for protocol::RemoteClient {
     fn status(&mut self, task: &RemoteTask) -> AppResult<RemoteTask> {
-        self.status(task)
-    }
-    fn keep(&mut self, task: &RemoteTask, cap: f64) -> AppResult<RemoteTask> {
-        self.keep(task, cap)
+        protocol::RemoteClient::status(self, task)
     }
     fn download(&mut self, url: &str) -> AppResult<Vec<u8>> {
         protocol::download(url)

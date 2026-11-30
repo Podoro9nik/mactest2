@@ -5,5 +5,9 @@ fn main() {
         chiikawizator_lib::self_test();
         return;
     }
+    if std::env::args().any(|a| a == "--check-connection") {
+        chiikawizator_lib::check_connection();
+        return;
+    }
     chiikawizator_lib::run();
 }

@@ -37,12 +37,20 @@ impl Store {
         for path in files.into_iter().take(5000) {
             let Ok(file) = File::open(path) else { continue };
             let mut bytes = Vec::new();
-            if file.take(1024 * 1024).read_to_end(&mut bytes).is_err() {
+            // An interrupted inline image response can temporarily be stored
+            // here. Completed records discard that copy once the PNG is saved.
+            let max_record_bytes = 64 * 1024 * 1024;
+            if file
+                .take(max_record_bytes + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+                || bytes.len() as u64 > max_record_bytes
+            {
                 continue;
             }
             let parsed = serde_json::from_slice::<Record>(&bytes)
                 .ok()
-                .filter(|r| r.schema == 4 && valid_id(&r.id))
+                .filter(|r| matches!(r.schema, 4 | 5) && valid_id(&r.id))
                 .or_else(|| legacy(&bytes));
             let Some(mut record) = parsed else { continue };
             match &record.state {
@@ -137,7 +145,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> AppResult<()> {
         .map_err(|_| "save_failed")?;
     let saved = file.persist(path).map_err(|_| "save_failed")?;
     saved.sync_all().map_err(|_| "save_failed")?;
-    // Make the renamed unlock intent durable before a paid request, including
+    // Make the renamed submission intent durable before a paid request, including
     // the directory entry on systems that support syncing directories.
     #[cfg(unix)]
     File::open(parent)
@@ -171,6 +179,7 @@ fn legacy(bytes: &[u8]) -> Option<Record> {
     };
     Some(Record {
         schema: 4,
+        provider: "legacy".into(),
         id: format!("r_{uuid}"),
         description: job["description"].as_str().unwrap_or("").into(),
         created_at: job["createdAt"].as_str().unwrap_or("").into(),

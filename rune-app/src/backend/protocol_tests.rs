@@ -1,404 +1,361 @@
 use super::*;
 use std::{
-    io::Write,
-    net::TcpListener,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::{self, JoinHandle},
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy)]
-enum UploadReply {
-    Success,
-    TooLarge,
-    Malformed,
-    Disconnect,
-}
-
-struct McpFixture {
-    endpoint: String,
-    requests: Arc<Mutex<Vec<Value>>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl McpFixture {
-    fn new(upload_reply: UploadReply) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
-        listener.set_nonblocking(true).unwrap();
-        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let captured = requests.clone();
-        let shutdown = stop.clone();
-        let thread = thread::spawn(move || {
-            let mut uploaded = 0;
-            while !shutdown.load(Ordering::Relaxed) {
-                let (mut socket, _) = match listener.accept() {
-                    Ok(socket) => socket,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                        continue;
-                    }
-                    Err(error) => panic!("fixture accept failed: {error}"),
-                };
-                // Accepted sockets can inherit O_NONBLOCK on macOS.
-                // Each fixture request is handled synchronously.
-                socket.set_nonblocking(false).unwrap();
-                socket
-                    .set_write_timeout(Some(Duration::from_secs(3)))
-                    .unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(3)))
-                    .unwrap();
-                let mut reader = BufReader::new(socket.try_clone().unwrap());
-                let mut length = 0;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some((name, value)) = line.split_once(':') {
-                        if name.eq_ignore_ascii_case("content-length") {
-                            length = value.trim().parse::<usize>().unwrap();
-                        }
-                    }
-                }
-                assert!(length <= MAX_MCP_BODY_BYTES);
-                let mut body = vec![0u8; length];
-                reader.read_exact(&mut body).unwrap();
-                let request: Value = serde_json::from_slice(&body).unwrap();
-                captured.lock().unwrap().push(request.clone());
-                let id = request["id"].clone();
-                let tool = request["params"]["name"].as_str().unwrap_or("");
-                let mut status = 200;
-                let mut content_type = "application/json";
-                let response = if request["method"] == "initialize" {
-                    json!({"id":id,"result":{"protocolVersion":"2025-03-26"}}).to_string()
-                } else if request["method"] == "notifications/initialized" {
-                    status = 202;
-                    String::new()
-                } else if tool == "elyum_upload" {
-                    uploaded += 1;
-                    match upload_reply {
-                        UploadReply::Disconnect => continue,
-                        UploadReply::TooLarge => {
-                            status = 413;
-                            json!({"id":null,"error":{"code":-32000,"message":"Payload Too Large: secret must not be exposed"}}).to_string()
-                        }
-                        UploadReply::Malformed => "not JSON".into(),
-                        UploadReply::Success => {
-                            content_type = "text/event-stream";
-                            format!(
-                                "data: {}\n\ndata: {}\n\n",
-                                json!({"method":"notifications/progress"}),
-                                json!({"id":id,"result":{"structuredContent":{"url":format!("/media/upload-{uploaded}")}}})
-                            )
-                        }
-                    }
-                } else {
-                    let data = match tool {
-                        "elyum_account" => json!({"balance":100}),
-                        "elyum_estimate" => json!({"credits":6}),
-                        "elyum_make_image" => json!({"jobId":"g_fixture"}),
-                        _ => panic!("unexpected fixture tool: {tool}"),
-                    };
-                    json!({"id":id,"result":{"structuredContent":data}}).to_string()
-                };
-                write!(socket, "HTTP/1.1 {status} Fixture\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
-            }
-        });
-        Self {
-            endpoint,
-            requests,
-            stop,
-            thread: Some(thread),
-        }
-    }
-
-    fn client(&self) -> RemoteClient {
-        RemoteClient {
-            http: Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(3))
-                .build()
-                .unwrap(),
-            headers: HeaderMap::new(),
-            counter: 0,
-            initialized: false,
-            test_endpoint: Some(self.endpoint.clone()),
-        }
-    }
-
-    fn tools(&self) -> Vec<Value> {
-        self.requests
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|request| request["method"] == "tools/call")
-            .map(|request| request["params"].clone())
-            .collect()
-    }
-}
-
-impl Drop for McpFixture {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.thread.take().unwrap().join().unwrap();
-    }
+fn model() -> Value {
+    json!({"id":MODEL,"top_provider":{"name":"mie","pricing":{"currency":"RUB","tiers":[
+        {"conditions":[],"cost_rub":"6.75000000"},
+        {"conditions":["image_resolution=1K"],"cost_rub":"3.00000000"},
+        {"conditions":["image_resolution=2K"],"cost_rub":"4.50000000"},
+        {"conditions":["image_resolution=4K"],"cost_rub":"6.75000000"}
+    ]}}})
 }
 
 fn task() -> RemoteTask {
     RemoteTask {
-        job_id: "g_abc".into(),
+        job_id: "gen_123456789".into(),
         gen_id: None,
         status: "queued".into(),
         url: None,
-        cost: Some(9.0),
-    }
-}
-#[test]
-fn sse_matches_id_and_ignores_progress() {
-    let stream = b"event: message\r\ndata: {\"method\":\"notifications/progress\"}\r\n\r\ndata: {\"id\":4,\"result\":{\"ok\":true}}\n\n";
-    assert_eq!(read_sse(&stream[..], 4).unwrap()["result"]["ok"], true);
-}
-#[test]
-fn sse_handles_final_frame_without_blank_line() {
-    assert_eq!(
-        read_sse(&b"data: {\"id\":2,\"result\":{}}"[..], 2).unwrap()["id"],
-        2
-    );
-}
-#[test]
-fn supports_both_tool_result_formats() {
-    assert_eq!(
-        tool_data(json!({"structuredContent":{"credits":6}})).unwrap()["credits"],
-        6
-    );
-    assert_eq!(
-        tool_data(json!({"content":[{"type":"text","text":"{\"credits\":6}"}]})).unwrap()["credits"],
-        6
-    );
-}
-#[test]
-fn provider_errors_never_echo_sensitive_diagnostics() {
-    let e = tool_data(json!({"isError":true,"structuredContent":{"error":"secret prompt token","code":"scope","status":403}})).unwrap_err();
-    assert_eq!(e, "scope");
-}
-#[test]
-fn payload_rejection_is_not_a_network_error() {
-    assert_eq!(provider_error(None, Some(413)), "upload_too_large");
-    let error = json!({"error":{"status":413,"message":"secret key and prompt"}});
-    for result in [
-        json!({"isError":true,"structuredContent":error}),
-        json!({"isError":true,"content":[{"type":"text","text":error.to_string()}]}),
-    ] {
-        assert_eq!(tool_data(result).unwrap_err(), "upload_too_large");
-    }
-    assert_eq!(
-        provider_error(Some("new_provider_error"), None),
-        "provider_error"
-    );
-}
-#[test]
-fn uploads_photo_and_style_with_matching_types_and_order_before_submit() {
-    let server = McpFixture::new(UploadReply::Success);
-    let task = server
-        .client()
-        .submit(
-            "A test scene",
-            &[
-                "data:image/jpeg;base64,cGhvdG8=".into(),
-                "data:image/png;base64,c3R5bGU=".into(),
-            ],
-            "1:1",
-            "1K",
-            false,
-            "fixture-client-ref",
-            6.0,
-        )
-        .unwrap();
-    assert_eq!(task.job_id, "g_fixture");
-    let calls = server.tools();
-    assert_eq!(
-        calls
-            .iter()
-            .map(|call| call["name"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        [
-            "elyum_account",
-            "elyum_estimate",
-            "elyum_upload",
-            "elyum_upload",
-            "elyum_make_image"
-        ]
-    );
-    assert_eq!(calls[2]["arguments"]["mimeType"], "image/jpeg");
-    assert_eq!(calls[2]["arguments"]["filename"], "reference-1.jpg");
-    assert_eq!(calls[2]["arguments"]["base64"], "cGhvdG8=");
-    assert_eq!(calls[3]["arguments"]["filename"], "reference-2.png");
-    assert_eq!(calls[3]["arguments"]["mimeType"], "image/png");
-    assert_eq!(
-        calls[4]["arguments"]["imageUrls"],
-        json!([
-            "https://elyum.ai/media/upload-1",
-            "https://elyum.ai/media/upload-2"
-        ])
-    );
-    assert_eq!(calls[4]["arguments"]["clientRef"], "fixture-client-ref");
-}
-#[test]
-fn upload_failure_stops_before_generation_and_never_retries_writes() {
-    for (reply, expected) in [
-        (UploadReply::TooLarge, "upload_too_large"),
-        (UploadReply::Malformed, "upload_response"),
-        (UploadReply::Disconnect, "upload_failed"),
-    ] {
-        let server = McpFixture::new(reply);
-        let error = server
-            .client()
-            .submit(
-                "A test scene",
-                &["data:image/jpeg;base64,cGhvdG8=".into()],
-                "1:1",
-                "1K",
-                false,
-                "fixture-client-ref",
-                6.0,
-            )
-            .unwrap_err();
-        assert_eq!(error, expected);
-        let calls = server.tools();
-        assert_eq!(
-            calls
-                .iter()
-                .map(|call| call["name"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            ["elyum_account", "elyum_estimate", "elyum_upload"]
-        );
+        cost: Some(4.5),
     }
 }
 
 #[test]
-fn higher_fresh_estimate_is_rejected_before_upload_or_generation() {
-    let server = McpFixture::new(UploadReply::Success);
-    let error = server
-        .client()
-        .submit("A scene", &[], "1:1", "1K", true, "fixture-cap", 3.0)
-        .unwrap_err();
-    assert_eq!(error, "price_changed");
-    let tools: Vec<_> = server
-        .tools()
-        .into_iter()
-        .map(|c| c["name"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(tools, ["elyum_account", "elyum_estimate"]);
+fn live_catalog_tier_is_selected_in_rubles_and_rejects_token_fallbacks() {
+    for (resolution, expected) in [("1K", 3.0), ("2K", 4.5), ("4K", 6.75)] {
+        let price = parse_price(&model(), resolution).unwrap();
+        assert_eq!(price.rub, expected);
+        assert_eq!(price.provider, "mie");
+    }
+    let mut changed = model();
+    changed["top_provider"]["pricing"]["tiers"][2]["cost_rub"] = json!("5.50000000");
+    assert_eq!(parse_price(&changed, "2K").unwrap().rub, 5.5);
+    changed["top_provider"]["pricing"] =
+        json!({"currency":"RUB","prompt":"0.1","completion":"0.2"});
+    assert_eq!(parse_price(&changed, "2K").unwrap_err(), "unknown_price");
+    assert_eq!(
+        parse_price(&json!({"id":"other"}), "2K").unwrap_err(),
+        "model_unavailable"
+    );
 }
+
 #[test]
-fn oversized_json_is_blocked_before_any_upload_is_sent() {
-    let server = McpFixture::new(UploadReply::Success);
-    let mut client = server.client();
-    client.initialized = true;
+fn balance_uses_available_decimal_not_amount_or_reserved_money() {
+    assert_eq!(
+        parse_balance(&json!({"amount":"50.50","available":"37.25","reservedAmount":"13.25"}))
+            .unwrap(),
+        37.25
+    );
+    assert_eq!(parse_balance(&json!({"available":0})).unwrap(), 0.0);
+    for value in [
+        json!({"amount":"10"}),
+        json!({"available":"NaN"}),
+        json!({"available":-1}),
+        json!({}),
+    ] {
+        assert_eq!(parse_balance(&value).unwrap_err(), "balance_unavailable");
+    }
+}
+
+#[test]
+fn text_and_photo_payloads_use_same_real_model_with_inline_reference_order() {
+    let price = parse_price(&model(), "2K").unwrap();
+    let references = vec![
+        "data:image/png;base64,YQ==".into(),
+        "data:image/jpeg;base64,Yg==".into(),
+    ];
+    let value = submission_body(
+        "A scene",
+        &references,
+        "3:4",
+        "2K",
+        "client-test",
+        4.5,
+        &price,
+    )
+    .unwrap();
+    assert_eq!(value["model"], MODEL);
+    assert_eq!(value["async"], true);
+    assert_eq!(value["input"]["image_resolution"], "2K");
+    assert_eq!(value["input"]["aspect_ratio"], "3:4");
+    assert_eq!(value["input"]["output_format"], "png");
+    assert_eq!(
+        value["input"]["images"][0],
+        json!({"type":"base64","data":references[0]})
+    );
+    assert_eq!(value["input"]["images"][1]["data"], references[1]);
+    assert_eq!(value["provider"]["only"], json!(["mie"]));
+    assert_eq!(value["provider"]["allow_fallbacks"], false);
+    assert_eq!(value["provider"]["max_price"]["image"], 4.5);
+    assert_eq!(value["provider"]["max_price"]["request"], 4.5);
+    assert_eq!(
+        submission_body("A scene", &references, "3:4", "2K", "c", 4.0, &price).unwrap_err(),
+        "price_changed"
+    );
+    let text = submission_body("A scene", &[], "1:1", "2K", "c", 4.5, &price).unwrap();
+    assert_eq!(text["input"]["images"], json!([]));
+}
+
+#[test]
+fn completed_status_returns_original_url_and_actual_cost() {
+    let result = parse_task(&json!({"id":"gen_123456789","model":MODEL,"status":"completed","data":{"url":"https://cdn.polza.ai/original.png"},"usage":{"cost_rub":"4.25"}}), &task()).unwrap();
+    assert_eq!(result.status, "completed");
+    assert_eq!(
+        result.url.as_deref(),
+        Some("https://cdn.polza.ai/original.png")
+    );
+    assert_eq!(result.cost, Some(4.25));
+    assert_eq!(
+        parse_task(&json!({"status":"pending"}), &task())
+            .unwrap()
+            .status,
+        "queued"
+    );
+    assert_eq!(
+        parse_task(&json!({"status":"processing"}), &task())
+            .unwrap()
+            .status,
+        "running"
+    );
+    assert_eq!(
+        parse_task(&json!({"status":"cancelled"}), &task())
+            .unwrap()
+            .status,
+        "failed"
+    );
+    assert_eq!(
+        parse_task(&json!({"status":"completed","model":"another"}), &task()).unwrap_err(),
+        "wrong_model"
+    );
+    assert_eq!(
+        parse_task(&json!({"id":"gen_another","status":"pending"}), &task()).unwrap_err(),
+        "provider_response"
+    );
+}
+
+#[test]
+fn private_urls_and_foreign_protocols_are_never_downloaded() {
+    for url in [
+        "http://cdn.polza.ai/x",
+        "file:///C:/private",
+        "https://localhost/x",
+        "https://127.0.0.1/x",
+        "https://10.1.2.3/x",
+        "https://169.254.169.254/x",
+        "https://user:password@cdn.polza.ai/x",
+        "https://host.local/x",
+        "https://[::1]/x",
+        "https://cdn.polza.ai:8443/x",
+    ] {
+        assert!(media_url(url).is_err(), "{url}");
+    }
+    assert!(media_url("https://cdn.polza.ai/image.png?signature=abc").is_ok());
+}
+
+#[derive(Clone, Debug)]
+struct Request {
+    first_line: String,
+    headers: String,
+    body: Value,
+}
+
+fn read_request(stream: &mut TcpStream) -> Request {
+    // Winsock may inherit the listener's nonblocking mode on accepted sockets.
+    // Keep only accept nonblocking; HTTP request reads use a bounded timeout.
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 4096];
+    let split = loop {
+        let n = stream.read(&mut buffer).unwrap();
+        assert!(n > 0);
+        bytes.extend_from_slice(&buffer[..n]);
+        if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position;
+        }
+    };
+    let headers = String::from_utf8(bytes[..split].to_vec()).unwrap();
+    let length = headers
+        .lines()
+        .find_map(|line| {
+            line.to_lowercase()
+                .strip_prefix("content-length:")
+                .map(|value| value.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+    while bytes.len() - split - 4 < length {
+        let n = stream.read(&mut buffer).unwrap();
+        assert!(n > 0);
+        bytes.extend_from_slice(&buffer[..n]);
+    }
+    Request {
+        first_line: headers.lines().next().unwrap().into(),
+        headers,
+        body: serde_json::from_slice(&bytes[split + 4..]).unwrap_or(Value::Null),
+    }
+}
+
+fn server(
+    replies: Vec<(u16, Value)>,
+) -> (
+    RemoteClient,
+    Arc<Mutex<Vec<Request>>>,
+    thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut client = RemoteClient::with_key("pza_test_credential_not_a_real_key").unwrap();
+    client.test_endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let capture = captured.clone();
+    let worker = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut index = 0;
+        let mut quiet_until = None;
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let request = read_request(&mut stream);
+                    capture.lock().unwrap().push(request);
+                    let (status, body) = replies
+                        .get(index)
+                        .unwrap_or_else(|| replies.last().unwrap());
+                    let body = body.to_string();
+                    write!(stream,"HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                    index += 1;
+                    if index >= replies.len() {
+                        quiet_until = Some(Instant::now() + Duration::from_millis(150));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if quiet_until.is_some_and(|time| Instant::now() >= time)
+                        || Instant::now() >= deadline
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    });
+    (client, captured, worker)
+}
+
+#[test]
+fn real_http_paid_post_is_single_attempt_even_after_gateway_error() {
+    let (client, captured, worker) = server(vec![(
+        502,
+        json!({"error":{"code":"BAD_GATEWAY","message":"untrusted secret message"}}),
+    )]);
+    let price = parse_price(&model(), "2K").unwrap();
     assert_eq!(
         client
-            .upload_reference(
-                &format!("data:image/png;base64,{}", "A".repeat(MAX_MCP_BODY_BYTES)),
-                1
-            )
+            .submit("A scene", &[], "1:1", "2K", "client-id", 4.5, &price)
             .unwrap_err(),
-        "upload_too_large"
+        "submit_uncertain"
     );
-    assert!(server.requests.lock().unwrap().is_empty());
-}
-#[test]
-fn locked_is_default_and_never_implies_payment() {
-    let result = json!({"status":"done","genId":"g_abc","model":"nano-banana-2-1-edit","outputs":[{"url":"/media/test","credits":6}]});
-    let preview = parse_task(&result, &task()).unwrap();
-    assert_eq!(preview.status, "preview");
-    assert_eq!(preview.cost, Some(6.0));
-    let mut result = result;
-    result["outputs"][0]["locked"] = json!(false);
-    assert_eq!(parse_task(&result, &preview).unwrap().status, "completed");
-}
-#[test]
-fn rejects_unsupported_model_and_non_https_media() {
-    assert!(media_url("http://example.com/picture.png").is_err());
-    assert!(parse_task(&json!({"status":"done","model":"other","outputs":[{"url":"https://elyum.ai/media/a"}]}),&task()).is_err());
-}
-#[test]
-fn an_estimate_cannot_substitute_for_a_missing_final_price() {
-    let result =
-        json!({"status":"done","genId":"g_abc","outputs":[{"url":"/media/test","locked":true}]});
-    let preview = parse_task(&result, &task()).unwrap();
-    assert_eq!(preview.cost, None);
-    assert_eq!(
-        super::super::types::check_keep(&preview, 9.0),
-        Err("unknown_price".into())
+    worker.join().unwrap();
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].first_line, "POST /v1/media HTTP/1.1");
+    assert_eq!(requests[0].body["provider"]["only"], json!(["mie"]));
+    assert!(
+        requests[0]
+            .headers
+            .to_lowercase()
+            .contains("authorization: bearer pza_test_credential_not_a_real_key")
     );
-}
-#[test]
-#[ignore = "Requires an RemoteClient key; account read only, no generation or spending"]
-fn live_account_read_only() {
-    let account = RemoteClient::new().unwrap().account().unwrap();
-    assert!(account.is_object());
-    assert!(parse_balance(&account).unwrap() >= 0.0);
 }
 
 #[test]
-fn account_balance_uses_available_balance_not_credit_limits_or_estimates() {
-    assert_eq!(
-        parse_balance(&json!({"balance":120.25,"credits":5000,"held":12})),
-        Ok(120.25)
-    );
-    assert_eq!(parse_balance(&json!({"balance":0})), Ok(0.0));
+fn real_http_read_retries_and_available_balance_remains_decimal() {
+    let (client, captured, worker) = server(vec![
+        (503, json!({})),
+        (200, json!({"amount":"100","available":"99.25"})),
+    ]);
+    assert_eq!(client.balance().unwrap(), 99.25);
+    worker.join().unwrap();
+    assert_eq!(captured.lock().unwrap().len(), 2);
 }
 
 #[test]
-fn balance_check_only_calls_the_read_only_account_tool() {
-    let server = McpFixture::new(UploadReply::Success);
-    assert_eq!(server.client().balance(), Ok(100.0));
-    let tools = server.tools();
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0]["name"], "elyum_account");
-    assert_eq!(tools[0]["arguments"], json!({}));
-}
-
-#[test]
-fn invalid_or_missing_balance_never_silently_becomes_zero() {
-    for value in [
-        json!({}),
-        json!({"credits":120}),
-        json!({"balance":null}),
-        json!({"balance":"120"}),
-        json!({"balance":-1}),
-        json!({"balance":f64::NAN}),
-        json!({"balance":f64::INFINITY}),
-        json!({"balance":{"remaining":120}}),
-    ] {
-        assert_eq!(parse_balance(&value), Err("balance_unavailable".into()));
-    }
-}
-#[test]
-#[ignore = "Requires an RemoteClient key; uploads one synthetic image, no generation or spending"]
-fn live_upload_prepared_photo() {
-    let mut seed = 81u32;
-    let image = image::RgbImage::from_fn(1600, 1200, |_, _| {
-        image::Rgb(std::array::from_fn(|_| {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed as u8
-        }))
-    });
-    let png = imaging::png_bytes(&image::DynamicImage::ImageRgb8(image)).unwrap();
-    let prepared = imaging::prepare_bytes(&png).unwrap();
-    assert!(prepared.starts_with("data:image/jpeg;base64,"));
-    let url = RemoteClient::new()
-        .unwrap()
-        .upload_reference(&prepared, 1)
+fn immediate_result_parser_failure_still_preserves_task_id() {
+    let (client, _, worker) = server(vec![(
+        200,
+        json!({"id":"aig_12345","status":"completed","data":{"unexpected":"future format"}}),
+    )]);
+    let result = client
+        .submit(
+            "A scene",
+            &[],
+            "1:1",
+            "2K",
+            "client-id",
+            4.5,
+            &parse_price(&model(), "2K").unwrap(),
+        )
         .unwrap();
-    assert!(url.starts_with("https://"));
+    worker.join().unwrap();
+    assert_eq!(result.job_id, "aig_12345");
+    assert_eq!(result.status, "queued");
+}
+
+#[test]
+fn status_does_not_accept_path_traversal_or_legacy_identifiers() {
+    for id in [
+        "g_old",
+        "../secret",
+        "gen_../../secret",
+        "gen_",
+        "abc",
+        "gen_test?key=x",
+    ] {
+        assert!(!valid_remote_id(id));
+    }
+    assert!(valid_remote_id("gen_1234567"));
+    assert!(valid_remote_id("aig_test-123_456"));
+}
+
+#[test]
+fn inline_original_is_bounded_decoded_and_normalized_to_png() {
+    let bytes = imaging::png_bytes(&image::DynamicImage::new_rgb8(256, 320)).unwrap();
+    let result = parse_task(
+        &json!({"status":"completed","data":{"b64_json":STANDARD.encode(&bytes)}}),
+        &task(),
+    )
+    .unwrap();
+    assert!(
+        result
+            .url
+            .as_ref()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
+    let output = download(result.url.as_deref().unwrap()).unwrap();
+    let decoded = imaging::decode(&output).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (256, 320));
+    assert!(inline_bytes("data:text/html;base64,YQ==").is_err());
+    assert!(
+        parse_task(
+            &json!({"status":"completed","data":{"b64_json":"bm90IGFuIGltYWdl"}}),
+            &task()
+        )
+        .is_err()
+    );
+    // Prefer an authenticated service's CDN URL over a redundant inline copy.
+    let result = parse_task(
+        &json!({"status":"completed","data":{"url":"https://cdn.polza.ai/a.png","b64_json":"bad"}}),
+        &task(),
+    )
+    .unwrap();
+    assert_eq!(result.url.as_deref(), Some("https://cdn.polza.ai/a.png"));
 }

@@ -1,64 +1,65 @@
+//! Polza's asynchronous Media API. Never retry a paid POST: the service does not
+//! support idempotency keys. Only catalog, balance, status and image reads retry.
 use super::{
     imaging,
     types::{AppResult, RemoteTask, valid_remote_id},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::{
+    Method,
     blocking::Client,
     header::{HeaderMap, HeaderValue},
 };
 use serde_json::{Value, json};
-use std::{
-    io::{BufRead, BufReader, Read},
-    time::Duration,
-};
+use std::{io::Read, time::Duration};
 
-pub const ENDPOINT: &str = "https://elyum.ai/mcp";
-const MODEL: &str = "nano-banana-2.1";
-// The MCP gateway limits the entire HTTP body, including base64 and JSON.
-const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const ENDPOINT: &str = "https://polza.ai/api";
+pub const MODEL: &str = "google/gemini-nano-banana-2.1";
+const MAX_JSON_BYTES: u64 = (imaging::MAX_BYTES * 4 / 3 + 1024 * 1024) as u64;
+const MAX_SUBMIT_BYTES: usize = 40 * 1024 * 1024;
 
-pub fn configured_key() -> String {
-    option_env!("CHIIKAWA_EMBEDDED_MCP_KEY")
-        .unwrap_or("")
-        .trim()
-        .to_string()
+pub fn configured_key() -> AppResult<String> {
+    crate::credentials::configured_key()
+}
+
+#[derive(Debug)]
+pub(crate) struct Price {
+    pub rub: f64,
+    pub provider: String,
 }
 
 pub struct RemoteClient {
     http: Client,
     headers: HeaderMap,
-    counter: u64,
-    initialized: bool,
     #[cfg(test)]
     test_endpoint: Option<String>,
 }
 
 impl RemoteClient {
     pub fn new() -> AppResult<Self> {
-        let key = configured_key();
-        if key.is_empty() {
+        let key = zeroize::Zeroizing::new(configured_key()?);
+        Self::with_key(&key)
+    }
+
+    fn with_key(key: &str) -> AppResult<Self> {
+        if key.trim().is_empty() {
             return Err("missing_key".into());
         }
         let mut headers = HeaderMap::new();
-        let mut authorization =
-            HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| "auth")?;
+        let bearer = zeroize::Zeroizing::new(format!("Bearer {}", key.trim()));
+        let mut authorization = HeaderValue::from_str(&bearer).map_err(|_| "auth")?;
         authorization.set_sensitive(true);
         headers.insert("authorization", authorization);
-        headers.insert(
-            "accept",
-            HeaderValue::from_static("application/json, text/event-stream"),
-        );
+        headers.insert("accept", HeaderValue::from_static("application/json"));
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(65))
+            .timeout(Duration::from_secs(90))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| "network")?;
         Ok(Self {
             http,
             headers,
-            counter: 0,
-            initialized: false,
             #[cfg(test)]
             test_endpoint: None,
         })
@@ -72,476 +73,391 @@ impl RemoteClient {
         ENDPOINT
     }
 
-    fn rpc(
-        &mut self,
-        method: &str,
-        params: Value,
-        notification: bool,
-        retry: bool,
-    ) -> AppResult<Value> {
-        self.counter += 1;
-        let id = self.counter;
-        let mut payload = json!({"jsonrpc":"2.0","method":method,"params":params});
-        if !notification {
-            payload["id"] = json!(id);
-        }
-        let body = serde_json::to_vec(&payload).map_err(|_| "invalid_settings")?;
-        if method == "tools/call"
-            && payload["params"]["name"] == "elyum_upload"
-            && body.len() > MAX_MCP_BODY_BYTES
-        {
+    fn request(&self, method: Method, path: &str, body: Option<&Value>) -> AppResult<Value> {
+        let paid = method == Method::POST;
+        let body = body
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|_| "invalid_settings")?;
+        if body.as_ref().is_some_and(|b| b.len() > MAX_SUBMIT_BYTES) {
             return Err("upload_too_large".into());
         }
-        let attempts = if retry { 3 } else { 1 };
+        let attempts = if paid { 1 } else { 3 };
         for attempt in 0..attempts {
-            let sent = self
+            let mut request = self
                 .http
-                .post(self.endpoint())
-                .headers(self.headers.clone())
-                .header("content-type", "application/json")
-                .body(body.clone())
-                .send();
-            let response = match sent {
+                .request(method.clone(), format!("{}{path}", self.endpoint()))
+                .headers(self.headers.clone());
+            if let Some(bytes) = &body {
+                request = request
+                    .header("content-type", "application/json")
+                    .body(bytes.clone());
+            }
+            let response = match request.send() {
                 Ok(response) => response,
-                Err(_) if attempt + 1 < attempts => {
-                    std::thread::sleep(Duration::from_secs(attempt + 1));
+                Err(_) if !paid && attempt + 1 < attempts => {
+                    retry_delay(attempt);
                     continue;
                 }
-                Err(_) => return Err("network".into()),
+                Err(_) => return Err(if paid { "submit_uncertain" } else { "network" }.into()),
             };
             let status = response.status().as_u16();
-            if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt + 1 < attempts {
-                std::thread::sleep(Duration::from_secs(attempt + 1));
+            if !paid && matches!(status, 429 | 500 | 502 | 503 | 504) && attempt + 1 < attempts {
+                retry_delay(attempt);
                 continue;
             }
             if !response.status().is_success() {
-                return Err(provider_error(None, Some(status)));
-            }
-            if let Some(session) = response.headers().get("mcp-session-id") {
-                self.headers.insert("mcp-session-id", session.clone());
-            }
-            if notification {
-                return Ok(json!({}));
-            }
-            let sse = response
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.contains("text/event-stream"));
-            let message = if sse {
-                read_sse(BufReader::new(response.take(8 * 1024 * 1024)), id)?
-            } else {
-                let value: Value = serde_json::from_reader(response.take(8 * 1024 * 1024))
-                    .map_err(|_| "provider_response")?;
-                if value["id"].as_u64() != Some(id) {
-                    return Err("provider_response".into());
+                // A gateway error or client timeout may have happened after creation.
+                // Never repeat this request, even when the gateway suggests retrying.
+                if paid && (status >= 500 || matches!(status, 408 | 409)) {
+                    return Err("submit_uncertain".into());
                 }
-                value
-            };
-            if let Some(error) = message.get("error") {
-                return Err(if error["code"].as_i64() == Some(-32602) {
-                    "invalid_settings".into()
-                } else {
-                    provider_error(
-                        error["code"].as_str(),
-                        error["data"]["status"].as_u64().map(|s| s as u16),
-                    )
-                });
+                let error: Value =
+                    serde_json::from_reader(response.take(MAX_JSON_BYTES)).unwrap_or(Value::Null);
+                return Err(provider_error(error["error"]["code"].as_str(), status));
             }
-            return message
-                .get("result")
-                .filter(|r| r.is_object())
-                .cloned()
-                .ok_or_else(|| "provider_response".into());
+            let parsed = serde_json::from_reader(response.take(MAX_JSON_BYTES)).map_err(|_| {
+                if paid {
+                    "submit_uncertain"
+                } else {
+                    "provider_response"
+                }
+            })?;
+            return Ok(parsed);
         }
         Err("network".into())
     }
 
-    fn initialize(&mut self) -> AppResult<()> {
-        if self.initialized {
-            return Ok(());
-        }
-        let result = self.rpc("initialize", json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"Chiikawizator","version":env!("CARGO_PKG_VERSION")}}), false, true)?;
-        let protocol = result["protocolVersion"]
-            .as_str()
-            .ok_or("provider_response")?;
-        self.headers.insert(
-            "mcp-protocol-version",
-            HeaderValue::from_str(protocol).map_err(|_| "provider_response")?,
-        );
-        self.rpc("notifications/initialized", json!({}), true, false)?;
-        self.initialized = true;
-        Ok(())
+    pub fn balance(&self) -> AppResult<f64> {
+        parse_balance(&self.request(Method::GET, "/v2/balance", None)?)
     }
 
-    pub fn tool(&mut self, name: &str, args: Value) -> AppResult<Value> {
-        let read = matches!(
-            name,
-            "elyum_account" | "elyum_models" | "elyum_estimate" | "elyum_wait" | "elyum_job_status"
-        );
-        if !read && !matches!(name, "elyum_upload" | "elyum_make_image" | "elyum_keep") {
+    pub fn quote(&self, resolution: &str) -> AppResult<Price> {
+        if !["1K", "2K", "4K"].contains(&resolution) {
             return Err("invalid_settings".into());
         }
-        self.initialize()?;
-        let result = self
-            .rpc(
-                "tools/call",
-                json!({"name":name,"arguments":args}),
-                false,
-                read,
-            )
-            .map_err(|e| {
-                if e == "network" && name == "elyum_make_image" {
-                    "submit_uncertain".into()
-                } else if e == "network" && name == "elyum_keep" {
-                    "keep_uncertain".into()
-                } else {
-                    e
-                }
-            })?;
-        tool_data(result)
-    }
-
-    pub fn quote(&mut self, prompt: &str, images: usize, resolution: &str) -> AppResult<f64> {
-        let data = self.tool("elyum_estimate", json!({"kind":"image","model":MODEL,"images":images,"resolution":resolution,"prompt":prompt}))?;
-        finite_cost(&data["credits"]).ok_or_else(|| "unknown_price".into())
-    }
-
-    pub fn account(&mut self) -> AppResult<Value> {
-        self.tool("elyum_account", json!({}))
-    }
-
-    pub fn balance(&mut self) -> AppResult<f64> {
-        parse_balance(&self.account()?)
+        let catalog = self.request(Method::GET, &format!("/v1/models/{MODEL}"), None)?;
+        parse_price(&catalog, resolution)
     }
 
     pub fn submit(
-        &mut self,
+        &self,
         prompt: &str,
-        refs: &[String],
+        references: &[String],
         ratio: &str,
         resolution: &str,
-        credit_mode: bool,
         client_ref: &str,
-        max_cost: f64,
+        cap: f64,
+        price: &Price,
     ) -> AppResult<RemoteTask> {
-        if refs.len() > 10 {
-            return Err("too_many_photos".into());
-        }
-        self.account()?;
-        let estimate = self.tool("elyum_estimate", json!({"kind":"image","model":MODEL,"images":refs.len(),"resolution":resolution,"prompt":prompt}))?;
-        if estimate["browserOnly"].as_bool() == Some(true) && !credit_mode {
-            return Err("browser_only".into());
-        }
-        let price = finite_cost(&estimate["credits"]).ok_or("unknown_price")?;
-        if !max_cost.is_finite() || max_cost < 0.0 {
-            return Err("unknown_price".into());
-        }
-        if price > max_cost + 0.000001 {
-            return Err("price_changed".into());
-        }
-        let mut urls = Vec::new();
-        for (i, reference) in refs.iter().enumerate() {
-            urls.push(self.upload_reference(reference, i + 1)?);
-        }
-        let mut params = json!({"prompt":prompt,"model":MODEL,"aspectRatio":ratio,"resolution":resolution,"imageUrls":urls,"clientRef":client_ref});
-        if credit_mode {
-            params["creditMode"] = json!(true);
-        }
-        let result = self.tool("elyum_make_image", params)?;
-        let id = result["jobId"]
+        let payload = submission_body(
+            prompt, references, ratio, resolution, client_ref, cap, price,
+        )?;
+        let result = self.request(Method::POST, "/v1/media", Some(&payload))?;
+        // A successful HTTP response that lacks a usable ID remains uncertain.
+        let id = result["id"]
             .as_str()
             .filter(|id| valid_remote_id(id))
-            .ok_or("provider_response")?;
-        Ok(RemoteTask {
+            .ok_or("submit_uncertain")?;
+        let task = RemoteTask {
             job_id: id.into(),
             gen_id: None,
             status: "queued".into(),
             url: None,
-            cost: finite_cost(&estimate["credits"]),
-        })
-    }
-
-    fn upload_reference(&mut self, reference: &str, index: usize) -> AppResult<String> {
-        let (header, encoded) = reference.split_once(',').ok_or("image_invalid")?;
-        let (mime, extension) = match header {
-            "data:image/png;base64" => ("image/png", "png"),
-            "data:image/jpeg;base64" => ("image/jpeg", "jpg"),
-            "data:image/webp;base64" => ("image/webp", "webp"),
-            _ => return Err("image_invalid".into()),
+            cost: Some(price.rub),
         };
-        let result = self.tool("elyum_upload", json!({"base64":encoded,"mimeType":mime,"filename":format!("reference-{index}.{extension}")}))
-            .and_then(|upload| media_url(upload["url"].as_str().ok_or("provider_response")?));
-        result.map_err(|error| match error.as_str() {
-            "network" => "upload_failed".into(),
-            "provider_response" => "upload_response".into(),
-            _ => error,
-        })
+        // Preserve the known task ID even if an immediate result shape changes.
+        // Subsequent GET can recover it without repeating the paid request.
+        if result.get("status").is_some() {
+            Ok(parse_task(&result, &task).unwrap_or(task))
+        } else {
+            Ok(task)
+        }
     }
 
-    pub fn status(&mut self, old: &RemoteTask) -> AppResult<RemoteTask> {
-        if !valid_remote_id(&old.job_id) {
+    pub fn status(&self, task: &RemoteTask) -> AppResult<RemoteTask> {
+        if !valid_remote_id(&task.job_id) {
             return Err("invalid_job_id".into());
         }
-        let result = self.tool(
-            "elyum_wait",
-            json!({"jobId":old.job_id,"timeoutSeconds":10,"thumbnails":false}),
-        )?;
-        parse_task(&result, old)
-    }
-
-    /// Called after validating the price cap and persisting the one-time unlock intent.
-    /// Write requests are deliberately never retried; the next attempt re-reads the job.
-    pub fn keep(&mut self, task: &RemoteTask, confirmed_cost: f64) -> AppResult<RemoteTask> {
-        if !super::types::check_keep(task, confirmed_cost)? {
-            return Ok(task.clone());
-        }
-        let result = self.tool("elyum_keep", json!({"genId":task.gen_id,"index":0}))?;
-        if let Some(url) = result["url"].as_str() {
-            return Ok(RemoteTask {
-                status: "completed".into(),
-                url: Some(media_url(url)?),
-                ..task.clone()
-            });
-        }
-        self.status(task)
+        parse_task(
+            &self.request(Method::GET, &format!("/v1/media/{}", task.job_id), None)?,
+            task,
+        )
     }
 }
 
-pub fn read_sse<R: BufRead>(mut reader: R, id: u64) -> AppResult<Value> {
-    let mut data = String::new();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let count = reader.read_line(&mut line).map_err(|_| "network")?;
-        if count == 0 || line.trim().is_empty() {
-            if !data.is_empty() {
-                let parsed: Value = serde_json::from_str(&data).map_err(|_| "provider_response")?;
-                if parsed["id"].as_u64() == Some(id) {
-                    return Ok(parsed);
-                }
-                data.clear();
-            }
-            if count == 0 {
-                break;
-            }
-        } else if let Some(value) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push('\n');
-            }
-            data.push_str(value.trim());
-        }
-    }
-    Err("provider_response".into())
+fn retry_delay(attempt: u64) {
+    #[cfg(not(test))]
+    std::thread::sleep(Duration::from_secs(attempt + 1));
+    #[cfg(test)]
+    let _ = attempt;
 }
 
-fn tool_data(result: Value) -> AppResult<Value> {
-    let data = result
-        .get("structuredContent")
-        .filter(|v| v.is_object())
-        .cloned()
-        .or_else(|| {
-            result["content"]
-                .as_array()?
-                .iter()
-                .filter(|item| item["type"] == "text")
-                .find_map(|item| {
-                    serde_json::from_str::<Value>(item["text"].as_str()?)
-                        .ok()
-                        .filter(|v| v.is_object())
-                })
-        })
-        .ok_or("provider_response")?;
-    if result["isError"].as_bool() == Some(true)
-        || data
-            .get("error")
-            .is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
-    {
-        let error = data.get("error").filter(|v| v.is_object()).unwrap_or(&data);
-        return Err(provider_error(
-            error["code"].as_str().or(data["code"].as_str()),
-            error["status"]
-                .as_u64()
-                .or(data["status"].as_u64())
-                .map(|s| s as u16),
-        ));
-    }
-    Ok(data)
+fn number(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|n| n.is_finite() && *n >= 0.0)
 }
 
-fn provider_error(code: Option<&str>, status: Option<u16>) -> String {
-    match code {
-        Some(
-            c @ ("auth"
-            | "scope"
-            | "key_cap"
-            | "maintenance"
-            | "renewal_failed"
-            | "insufficient_credits"
-            | "content_refused"
-            | "browser_only"),
-        ) => c.into(),
-        Some("prompt_too_long") => "description_too_long".into(),
-        Some("locked") => "result_not_ready".into(),
-        Some("payload_too_large" | "request_too_large" | "file_too_large") => {
-            "upload_too_large".into()
-        }
-        _ => match status {
-            Some(401) => "auth",
-            Some(402) => "insufficient_credits",
-            Some(403) => "scope",
-            Some(404) => "job_not_found",
-            Some(413) => "upload_too_large",
-            Some(429) => "rate_limit",
-            Some(400) => "invalid_settings",
-            _ => "provider_error",
-        }
-        .into(),
-    }
+fn parse_balance(value: &Value) -> AppResult<f64> {
+    // amount includes reservations. Only available is spendable.
+    number(&value["available"]).ok_or_else(|| "balance_unavailable".into())
 }
 
-fn finite_cost(value: &Value) -> Option<f64> {
-    value.as_f64().filter(|c| c.is_finite() && *c >= 0.0)
-}
-
-fn parse_balance(account: &Value) -> AppResult<f64> {
-    // The account tool's balance is the current available credit balance.
-    // Plan limits, historical charges and estimates are not substitutes.
-    finite_cost(&account["balance"]).ok_or_else(|| "balance_unavailable".into())
-}
-
-pub fn parse_task(data: &Value, old: &RemoteTask) -> AppResult<RemoteTask> {
-    match data["status"].as_str().unwrap_or("") {
-        "queued" | "pending" => {
-            return Ok(RemoteTask {
-                status: "queued".into(),
-                ..old.clone()
-            });
-        }
-        "running" | "processing" => {
-            return Ok(RemoteTask {
-                status: "running".into(),
-                ..old.clone()
-            });
-        }
-        "failed" | "error" | "canceled" | "cancelled" => {
-            return Ok(RemoteTask {
-                status: "failed".into(),
-                ..old.clone()
-            });
-        }
-        "done" | "completed" | "succeeded" => (),
-        _ => return Err("provider_response".into()),
-    }
-    let result = data.get("result").filter(|r| r.is_object()).unwrap_or(data);
-    let model = result["model"].as_str().or(data["model"].as_str());
-    if model.is_some_and(|m| ![MODEL, "nano-banana-2-1", "nano-banana-2-1-edit"].contains(&m)) {
-        return Err("wrong_model".into());
-    }
-    let output = result
-        .get("outputs")
-        .or_else(|| result.get("images"))
-        .and_then(|a| a.as_array())
-        .and_then(|a| a.first())
-        .ok_or("provider_response")?;
-    let locked = output["locked"]
-        .as_bool()
-        .or(result["locked"].as_bool())
-        .or(data["locked"].as_bool())
-        .unwrap_or(true);
-    let url = if locked {
-        output["previewUrl"]
-            .as_str()
-            .or(output["url"].as_str())
-            .or(output.as_str())
+fn parse_price(value: &Value, resolution: &str) -> AppResult<Price> {
+    let model = if value["id"] == MODEL {
+        value
+    } else if value["data"]["id"] == MODEL {
+        &value["data"]
     } else {
-        output["url"].as_str().or(output.as_str())
+        value["data"]
+            .as_array()
+            .and_then(|models| models.iter().find(|model| model["id"] == MODEL))
+            .ok_or("model_unavailable")?
+    };
+    let provider = &model["top_provider"];
+    let name = provider["name"]
+        .as_str()
+        .filter(|name| !name.is_empty() && name.len() <= 80)
+        .ok_or("unknown_price")?;
+    let pricing = &provider["pricing"];
+    if pricing["currency"] != "RUB" {
+        return Err("unknown_price".into());
     }
-    .ok_or("provider_response")?;
-    let cost = finite_cost(&output["credits"])
-        .or_else(|| finite_cost(&result["unlockCredits"]))
-        .or_else(|| finite_cost(&result["credits"]))
-        .or_else(|| {
-            if ["preview", "completed"].contains(&old.status.as_str()) {
-                old.cost
-            } else {
-                None
-            }
-        });
-    Ok(RemoteTask {
-        job_id: old.job_id.clone(),
-        gen_id: result["genId"]
-            .as_str()
-            .or(data["genId"].as_str())
-            .map(String::from)
-            .or(old.gen_id.clone()),
-        status: if locked { "preview" } else { "completed" }.into(),
-        url: Some(media_url(url)?),
-        cost,
+    // Fixed RUB tiers only: never present token pricing as a fixed quote.
+    let tiers = pricing["tiers"].as_array().ok_or("unknown_price")?;
+    let condition = format!("image_resolution={resolution}");
+    let tier = tiers
+        .iter()
+        .find(|tier| tier["conditions"] == json!([condition]))
+        .or_else(|| tiers.iter().find(|tier| tier["conditions"] == json!([])))
+        .ok_or("unknown_price")?;
+    Ok(Price {
+        rub: number(&tier["cost_rub"]).ok_or("unknown_price")?,
+        provider: name.into(),
     })
 }
 
-pub fn media_url(raw: &str) -> AppResult<String> {
-    let value = if raw.starts_with("/media/") {
-        format!("https://elyum.ai{raw}")
-    } else {
-        raw.to_string()
-    };
-    let url = url::Url::parse(&value).map_err(|_| "provider_response")?;
-    if url.scheme() != "https"
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return Err("provider_response".into());
+fn submission_body(
+    prompt: &str,
+    references: &[String],
+    ratio: &str,
+    resolution: &str,
+    client_ref: &str,
+    cap: f64,
+    price: &Price,
+) -> AppResult<Value> {
+    if !cap.is_finite() || cap < 0.0 || !price.rub.is_finite() || price.rub < 0.0 {
+        return Err("unknown_price".into());
     }
-    Ok(value)
+    if price.rub > cap + 0.000001 {
+        return Err("price_changed".into());
+    }
+    if prompt.trim().is_empty()
+        || prompt.chars().count() > 20_000
+        || references.len() > 10
+        || !["1K", "2K", "4K"].contains(&resolution)
+        || !["1:1", "3:4", "4:3", "9:16", "16:9"].contains(&ratio)
+    {
+        return Err("invalid_settings".into());
+    }
+    for reference in references {
+        let (header, bytes) = reference.split_once(',').ok_or("image_invalid")?;
+        if ![
+            "data:image/png;base64",
+            "data:image/jpeg;base64",
+            "data:image/webp;base64",
+        ]
+        .contains(&header)
+            || bytes.is_empty()
+            || bytes.len() > imaging::MAX_REFERENCE_IMAGE_BYTES * 4 / 3 + 8
+        {
+            return Err("image_invalid".into());
+        }
+    }
+    let images: Vec<_> = references
+        .iter()
+        .map(|image| json!({"type":"base64", "data":image}))
+        .collect();
+    Ok(json!({
+        "model": MODEL,
+        "input": {"prompt":prompt,"images":images,"aspect_ratio":ratio,"image_resolution":resolution,"output_format":"png"},
+        "provider": {"only":[price.provider],"allow_fallbacks":false,"require_parameters":true,"max_price":{"image":cap,"request":cap}},
+        "async":true,
+        "user":client_ref
+    }))
 }
 
-pub fn download(url: &str) -> AppResult<Vec<u8>> {
-    let url = media_url(url)?;
-    // A completely separate client: the MCP bearer token never reaches image hosts.
+fn provider_error(code: Option<&str>, status: u16) -> String {
+    match code {
+        Some("CONTENT_POLICY_VIOLATION" | "CONTENT_REFUSED" | "SAFETY_VIOLATION") => {
+            "content_refused"
+        }
+        Some("INSUFFICIENT_FUNDS" | "INSUFFICIENT_BALANCE") => "insufficient_credits",
+        _ => match status {
+            401 => "auth",
+            402 => "insufficient_credits",
+            403 => "scope",
+            404 => "job_not_found",
+            413 => "upload_too_large",
+            429 => "rate_limit",
+            400 | 422 => "invalid_settings",
+            _ => "provider_error",
+        },
+    }
+    .into()
+}
+
+pub fn parse_task(data: &Value, old: &RemoteTask) -> AppResult<RemoteTask> {
+    if let Some(id) = data["id"].as_str() {
+        if id != old.job_id {
+            return Err("provider_response".into());
+        }
+    }
+    if data["model"].as_str().is_some_and(|model| model != MODEL) {
+        return Err("wrong_model".into());
+    }
+    let status = match data["status"].as_str().unwrap_or("") {
+        "pending" | "queued" => "queued",
+        "processing" | "running" => "running",
+        "failed" | "cancelled" | "canceled" => "failed",
+        "completed" | "succeeded" => "completed",
+        _ => return Err("provider_response".into()),
+    };
+    let mut task = RemoteTask {
+        status: status.into(),
+        cost: number(&data["usage"]["cost_rub"]).or(old.cost),
+        ..old.clone()
+    };
+    if status == "completed" {
+        let result = data.get("data").ok_or("provider_response")?;
+        let url = result["url"]
+            .as_str()
+            .or_else(|| result.as_array()?.first()?["url"].as_str())
+            .or_else(|| result["images"].as_array()?.first()?["url"].as_str());
+        task.url = Some(if let Some(url) = url {
+            media_url(url)?
+        } else {
+            let encoded = result["b64_json"]
+                .as_str()
+                .or_else(|| result.as_array()?.first()?["b64_json"].as_str())
+                .ok_or("provider_response")?;
+            let bytes = inline_bytes(encoded)?;
+            // Check decoding and pixel limits before storing an inline result.
+            imaging::decode(&bytes)?;
+            format!("data:image/png;base64,{}", STANDARD.encode(bytes))
+        });
+    }
+    Ok(task)
+}
+
+pub fn media_url(raw: &str) -> AppResult<String> {
+    let url = url::Url::parse(raw).map_err(|_| "provider_response")?;
+    if !is_public_https(&url) {
+        return Err("provider_response".into());
+    }
+    Ok(url.to_string())
+}
+
+fn is_public_https(url: &url::Url) -> bool {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some_and(|port| port != 443)
+    {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            host.contains('.')
+                && host != "localhost"
+                && !host.ends_with(".localhost")
+                && !host.ends_with(".local")
+                && !host.ends_with(".internal")
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast())
+        }
+        Some(url::Host::Ipv6(_)) | None => false,
+    }
+}
+
+pub fn download(raw: &str) -> AppResult<Vec<u8>> {
+    if raw.starts_with("data:image/") {
+        return imaging::png_bytes(&imaging::decode(&inline_bytes(raw)?)?);
+    }
+    let url = media_url(raw)?;
+    // Separate unauthenticated client: never forward the API credential to a CDN.
     let http = Client::builder()
         .timeout(Duration::from_secs(60))
         .connect_timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::custom(|a| {
-            if a.previous().len() >= 5 || a.url().scheme() != "https" {
-                a.stop()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 || !is_public_https(attempt.url()) {
+                attempt.stop()
             } else {
-                a.follow()
+                attempt.follow()
             }
         }))
         .build()
         .map_err(|_| "network")?;
     for attempt in 0..3 {
-        let response = http.get(&url).send();
-        let mut response = match response {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) if !matches!(r.status().as_u16(), 429 | 500 | 502 | 503 | 504) => {
+        let response = match http.get(&url).send() {
+            Ok(response) if response.status().is_success() => response,
+            Ok(response) if !matches!(response.status().as_u16(), 429 | 500 | 502 | 503 | 504) => {
                 return Err("download_failed".into());
             }
             _ if attempt < 2 => {
-                std::thread::sleep(Duration::from_secs(attempt + 1));
+                retry_delay(attempt);
                 continue;
             }
             _ => return Err("download_failed".into()),
         };
         if response
             .content_length()
-            .is_some_and(|v| v > imaging::MAX_BYTES as u64)
+            .is_some_and(|size| size > imaging::MAX_BYTES as u64)
         {
             return Err("image_too_large".into());
         }
         let mut bytes = Vec::new();
         response
-            .by_ref()
             .take((imaging::MAX_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|_| "download_failed")?;
-        let image = imaging::decode(&bytes).map_err(|_| "download_failed")?;
-        return imaging::png_bytes(&image);
+        return imaging::png_bytes(&imaging::decode(&bytes).map_err(|_| "download_failed")?);
     }
     Err("download_failed".into())
+}
+
+fn inline_bytes(raw: &str) -> AppResult<Vec<u8>> {
+    let encoded = if raw.starts_with("data:") {
+        let (header, encoded) = raw.split_once(',').ok_or("image_invalid")?;
+        if ![
+            "data:image/png;base64",
+            "data:image/jpeg;base64",
+            "data:image/webp;base64",
+        ]
+        .contains(&header)
+        {
+            return Err("image_invalid".into());
+        }
+        encoded
+    } else {
+        raw
+    };
+    if encoded.len() > imaging::MAX_BYTES * 4 / 3 + 8 {
+        return Err("image_too_large".into());
+    }
+    let bytes = STANDARD.decode(encoded).map_err(|_| "image_invalid")?;
+    if bytes.is_empty() || bytes.len() > imaging::MAX_BYTES {
+        return Err("image_too_large".into());
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

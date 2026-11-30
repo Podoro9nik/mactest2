@@ -1,4 +1,5 @@
+mod build_secret;
 fn main() {
-    println!("cargo:rerun-if-env-changed=CHIIKAWA_EMBEDDED_MCP_KEY");
+    build_secret::embed();
     tauri_build::build();
 }

@@ -3,47 +3,30 @@ use serde_json::json;
 
 struct Fake {
     task: RemoteTask,
-    keeps: usize,
+    reads: usize,
     downloads: usize,
-    lose_keep_reply: bool,
-    apply_payment: bool,
     fail_download: bool,
 }
-
 impl Fake {
     fn new() -> Self {
         Self {
             task: RemoteTask {
-                job_id: "g_aabbcc".into(),
-                gen_id: Some("g_aabbcc".into()),
-                status: "preview".into(),
-                url: Some("https://example.invalid/locked".into()),
-                cost: Some(6.0),
+                job_id: "gen_123456".into(),
+                gen_id: None,
+                status: "completed".into(),
+                url: Some("https://example.invalid/original".into()),
+                cost: Some(4.5),
             },
-            keeps: 0,
+            reads: 0,
             downloads: 0,
-            lose_keep_reply: false,
-            apply_payment: true,
             fail_download: false,
         }
     }
 }
-
 impl Provider for Fake {
     fn status(&mut self, _: &RemoteTask) -> AppResult<RemoteTask> {
+        self.reads += 1;
         Ok(self.task.clone())
-    }
-    fn keep(&mut self, _: &RemoteTask, _: f64) -> AppResult<RemoteTask> {
-        self.keeps += 1;
-        if self.apply_payment {
-            self.task.status = "completed".into();
-            self.task.url = Some("https://example.invalid/original".into());
-        }
-        if self.lose_keep_reply {
-            Err("keep_uncertain".into())
-        } else {
-            Ok(self.task.clone())
-        }
     }
     fn download(&mut self, url: &str) -> AppResult<Vec<u8>> {
         assert_eq!(url, "https://example.invalid/original");
@@ -54,14 +37,14 @@ impl Provider for Fake {
         imaging::png_bytes(&image::DynamicImage::new_rgb8(256, 256))
     }
 }
-
 fn record(fake: &Fake) -> Record {
     Record {
-        schema: 4,
+        schema: 5,
+        provider: "polza".into(),
         id: format!("r_{}", uuid::Uuid::new_v4()),
         description: "Friends".into(),
         created_at: chrono::Utc::now().to_rfc3339(),
-        consent: Consent::Automatic { max_cost: 6.0 },
+        consent: Consent::Automatic { max_cost: 4.5 },
         state: WorkState::Submitted {
             remote: fake.task.clone(),
         },
@@ -70,176 +53,161 @@ fn record(fake: &Fake) -> Record {
 }
 
 #[test]
-fn original_is_unlocked_once_and_no_locked_image_reaches_ui() {
+fn finished_original_is_saved_and_no_incomplete_image_reaches_ui() {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::new(dir.path().into()).unwrap();
     let mut fake = Fake::new();
-    let mut job = record(&fake);
+    let mut record = record(&fake);
     let mut updates = Vec::new();
-    let completed = engine
-        .run_record(&mut job, &mut fake, &mut |value| updates.push(value))
+    let job = engine
+        .run_record(&mut record, &mut fake, &mut |job| updates.push(job))
         .unwrap();
-    assert_eq!(completed.stage, Stage::Completed);
-    assert!(completed.image_path.as_ref().unwrap().is_file());
-    for update in updates {
-        if update.stage != Stage::Completed {
-            assert!(update.image_path.is_none());
-        }
-    }
-    assert_eq!(fake.keeps, 1);
-    assert_eq!(fake.downloads, 1);
-    engine.run_record(&mut job, &mut fake, &mut |_| {}).unwrap();
-    assert_eq!(fake.keeps, 1);
-    assert_eq!(fake.downloads, 1);
-}
-
-#[test]
-fn paid_request_with_lost_response_recovers_after_restart_without_repaying() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fake = Fake::new();
-    fake.lose_keep_reply = true;
-    let mut job = record(&fake);
-    {
-        let engine = Engine::new(dir.path().into()).unwrap();
-        assert_eq!(
-            engine
-                .run_record(&mut job, &mut fake, &mut |_| {})
-                .unwrap_err(),
-            "keep_uncertain"
-        );
-        assert!(matches!(
-            engine.store.read(&job.id).unwrap().state,
-            WorkState::Unlocking { .. }
-        ));
-    }
-    let engine = Engine::new(dir.path().into()).unwrap();
-    let mut persisted = engine.store.read(&job.id).unwrap();
-    assert_eq!(
-        engine
-            .run_record(&mut persisted, &mut fake, &mut |_| {})
-            .unwrap()
-            .stage,
-        Stage::Completed
+    assert_eq!(job.stage, Stage::Completed);
+    assert!(job.image_path.unwrap().is_file());
+    assert!(
+        updates
+            .iter()
+            .filter(|job| job.stage != Stage::Completed)
+            .all(|job| job.image_path.is_none())
     );
-    assert_eq!(fake.keeps, 1);
+    assert_eq!(fake.downloads, 1);
+    let reads = fake.reads;
+    engine
+        .run_record(&mut record, &mut fake, &mut |_| {})
+        .unwrap();
+    assert_eq!(fake.downloads, 1);
+    assert_eq!(fake.reads, reads);
 }
 
 #[test]
-fn uncertain_but_still_locked_payment_is_never_replayed() {
+fn submit_uncertainty_survives_restart_and_cannot_poll_or_replay() {
     let dir = tempfile::tempdir().unwrap();
     let mut fake = Fake::new();
-    fake.lose_keep_reply = true;
-    fake.apply_payment = false;
-    let mut job = record(&fake);
+    let id;
     {
         let engine = Engine::new(dir.path().into()).unwrap();
-        assert_eq!(
-            engine
-                .run_record(&mut job, &mut fake, &mut |_| {})
-                .unwrap_err(),
-            "keep_uncertain"
-        );
+        let mut record = record(&fake);
+        id = record.id.clone();
+        record.state = WorkState::Submitting {
+            client_ref: "persistent-client-reference".into(),
+        };
+        engine.store.save(&record).unwrap();
     }
     let engine = Engine::new(dir.path().into()).unwrap();
-    let mut persisted = engine.store.read(&job.id).unwrap();
+    let mut record = engine.store.read(&id).unwrap();
+    assert_eq!(record.last_error.as_deref(), Some("submit_uncertain"));
     for _ in 0..2 {
         assert_eq!(
             engine
-                .run_record(&mut persisted, &mut fake, &mut |_| {})
+                .run_record(&mut record, &mut fake, &mut |_| {})
                 .unwrap_err(),
-            "keep_uncertain"
+            "submit_uncertain"
         );
     }
-    assert_eq!(fake.keeps, 1);
+    assert!(matches!(
+        engine.store.read(&id).unwrap().state,
+        WorkState::Submitting { .. }
+    ));
+    assert_eq!(fake.reads, 0);
     assert_eq!(fake.downloads, 0);
 }
 
 #[test]
-fn download_failure_remembers_unlock_before_retrying() {
+fn interrupted_download_recovers_known_original_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let mut fake = Fake::new();
     fake.fail_download = true;
-    let mut job = record(&fake);
+    let mut record = record(&fake);
     {
         let engine = Engine::new(dir.path().into()).unwrap();
         assert_eq!(
             engine
-                .run_record(&mut job, &mut fake, &mut |_| {})
+                .run_record(&mut record, &mut fake, &mut |_| {})
                 .unwrap_err(),
             "download_failed"
         );
         assert!(matches!(
-            engine.store.read(&job.id).unwrap().state,
+            engine.store.read(&record.id).unwrap().state,
             WorkState::Unlocked { .. }
         ));
     }
     fake.fail_download = false;
     let engine = Engine::new(dir.path().into()).unwrap();
-    let mut persisted = engine.store.read(&job.id).unwrap();
-    engine
-        .run_record(&mut persisted, &mut fake, &mut |_| {})
-        .unwrap();
-    assert_eq!(fake.keeps, 1);
+    let mut record = engine.store.read(&record.id).unwrap();
+    assert_eq!(
+        engine
+            .run_record(&mut record, &mut fake, &mut |_| {})
+            .unwrap()
+            .stage,
+        Stage::Completed
+    );
+    assert_eq!(fake.reads, 1);
     assert_eq!(fake.downloads, 2);
 }
 
 #[test]
-fn changed_or_unknown_final_price_never_spends() {
-    for cost in [Some(9.0), None] {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = Engine::new(dir.path().into()).unwrap();
-        let mut fake = Fake::new();
-        fake.task.cost = cost;
-        let mut job = record(&fake);
-        assert_eq!(
-            engine
-                .run_record(&mut job, &mut fake, &mut |_| {})
-                .unwrap_err(),
-            if cost.is_some() {
-                "price_changed"
-            } else {
-                "unknown_price"
-            }
-        );
-        assert_eq!(fake.keeps, 0);
-        assert_eq!(fake.downloads, 0);
-    }
+fn obsolete_jobs_never_contact_the_replacement_provider_but_local_art_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(dir.path().into()).unwrap();
+    let mut fake = Fake::new();
+    let mut record = record(&fake);
+    record.provider = "legacy".into();
+    record.schema = 4;
+    assert_eq!(record.public().cost, None);
+    assert_eq!(record.public().stage, Stage::Failed);
+    assert_eq!(record.public().error.as_deref(), Some("legacy_job"));
+    assert_eq!(
+        engine
+            .run_record(&mut record, &mut fake, &mut |_| {})
+            .unwrap_err(),
+        "legacy_job"
+    );
+    assert_eq!(fake.reads, 0);
+    let original = dir.path().join("outputs").join("old.png");
+    std::fs::write(
+        &original,
+        imaging::png_bytes(&image::DynamicImage::new_rgb8(256, 256)).unwrap(),
+    )
+    .unwrap();
+    record.state = WorkState::Complete {
+        remote: None,
+        path: original,
+    };
+    engine.store.save(&record).unwrap();
+    assert_eq!(
+        engine
+            .run_record(&mut record, &mut fake, &mut |_| {})
+            .unwrap()
+            .stage,
+        Stage::Completed
+    );
+    assert!(!engine.load_image(&record.id).unwrap().is_empty());
+    assert_eq!(fake.reads, 0);
+    assert_eq!(fake.downloads, 0);
 }
 
 #[test]
-fn old_manual_preview_and_imported_ids_have_no_spending_authority() {
+fn schema_four_records_without_provider_are_imported_as_legacy() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("jobs")).unwrap();
-    let mut fake = Fake::new();
-    let uuid = uuid::Uuid::new_v4();
-    let old = json!({"job":{"id":format!("c_{uuid}"),"description":"Legacy","createdAt":"2026-01-01","status":"preview","imagePath":"preview.png"},"remote":fake.task});
+    let mut value = serde_json::to_value(record(&Fake::new())).unwrap();
+    value["schema"] = json!(4);
+    value.as_object_mut().unwrap().remove("provider");
+    let id = value["id"].as_str().unwrap().to_string();
     std::fs::write(
-        dir.path().join("jobs").join(format!("c_{uuid}.json")),
-        old.to_string(),
+        dir.path().join("jobs").join(format!("{id}.json")),
+        value.to_string(),
     )
     .unwrap();
     let engine = Engine::new(dir.path().into()).unwrap();
-    let mut job = engine.store.read(&format!("r_{uuid}")).unwrap();
-    assert!(job.public().image_path.is_none());
-    assert_eq!(
-        engine
-            .run_record(&mut job, &mut fake, &mut |_| {})
-            .unwrap_err(),
-        "original_locked"
-    );
-    assert_eq!(fake.keeps, 0);
-    // A later external unlock can be read without a second paid action.
-    fake.task.status = "completed".into();
-    fake.task.url = Some("https://example.invalid/original".into());
-    engine.run_record(&mut job, &mut fake, &mut |_| {}).unwrap();
-    assert_eq!(fake.keeps, 0);
+    assert_eq!(engine.store.read(&id).unwrap().provider, "legacy");
 }
 
 #[test]
 fn store_is_exclusive_and_export_cannot_read_an_unrelated_file() {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::new(dir.path().into()).unwrap();
-    assert!(matches!(Engine::new(dir.path().into()), Err(code) if code == "already_running"));
+    assert!(matches!(Engine::new(dir.path().into()), Err(code) if code=="already_running"));
     let outside = dir.path().join("private.png");
     std::fs::write(&outside, b"private").unwrap();
     assert!(engine.store.image_path(&outside).is_err());
@@ -290,7 +258,26 @@ fn eight_photos_and_custom_reference_stay_in_order_under_ten_inputs() {
 }
 
 #[test]
-fn noisy_photo_is_encoded_under_the_full_json_limit() {
+fn old_skill_property_is_ignored_without_injecting_workflow_guidance() {
+    let request = GenerateRequest {
+        description: "Tea with friends".into(),
+        ..Default::default()
+    };
+    let baseline = prompts::build_prompt(&request, 3).unwrap();
+    let mut old = serde_json::to_value(request).unwrap();
+    old["skill"] = json!("sticker");
+    let restored: GenerateRequest = serde_json::from_value(old).unwrap();
+    assert_eq!(prompts::build_prompt(&restored, 3).unwrap(), baseline);
+    assert!(
+        serde_json::to_value(restored)
+            .unwrap()
+            .get("skill")
+            .is_none()
+    );
+}
+
+#[test]
+fn noisy_source_photo_is_bounded_for_inline_media_body() {
     let mut seed = 81u32;
     let image = image::RgbImage::from_fn(1600, 1200, |_, _| {
         image::Rgb(std::array::from_fn(|_| {
@@ -304,9 +291,7 @@ fn noisy_photo_is_encoded_under_the_full_json_limit() {
     assert!(original.len() > 4 * 1024 * 1024);
     let prepared = imaging::prepare_bytes(&original).unwrap();
     assert!(prepared.starts_with("data:image/jpeg;base64,"));
-    let (_, encoded) = prepared.split_once(',').unwrap();
-    let request = json!({"jsonrpc":"2.0","id":u64::MAX,"method":"tools/call","params":{"name":"elyum_upload","arguments":{"base64":encoded,"mimeType":"image/jpeg","filename":"reference-10.jpg"}}});
-    assert!(serde_json::to_vec(&request).unwrap().len() < 4 * 1024 * 1024);
+    assert!(imaging::data_bytes(&prepared).unwrap().len() <= imaging::MAX_REFERENCE_IMAGE_BYTES);
 }
 
 #[test]
@@ -315,4 +300,18 @@ fn small_references_are_not_needlessly_enlarged_to_2048() {
     let prepared = imaging::prepare_bytes(&source).unwrap();
     let decoded = imaging::decode(&imaging::data_bytes(&prepared).unwrap()).unwrap();
     assert_eq!((decoded.width(), decoded.height()), (256, 320));
+}
+
+#[test]
+fn invalid_photos_or_options_fail_before_any_generation() {
+    let mut request = GenerateRequest {
+        mode: "photo".into(),
+        ..Default::default()
+    };
+    assert_eq!(request.validate().unwrap_err(), "photos_required");
+    request.photos = vec!["nonexistent.png".into(); 9];
+    assert_eq!(request.validate().unwrap_err(), "too_many_photos");
+    request.photos.truncate(1);
+    request.strength = f32::NAN;
+    assert_eq!(request.validate().unwrap_err(), "invalid_settings");
 }

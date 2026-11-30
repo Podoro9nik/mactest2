@@ -4,9 +4,9 @@ import { createReadStream, createWriteStream } from 'node:fs';
 import { open, stat, unlink } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 const [operation, input, output] = process.argv.slice(2);
-const secret = process.env.CHIIKAWA_EMBEDDED_MCP_KEY;
+const secret = process.env.CHIIKAWIZATOR_ARTIFACT_KEY;
 if (!secret || !input || !output || !['encrypt','decrypt'].includes(operation))
-  throw new Error('Use encrypt|decrypt INPUT OUTPUT with CHIIKAWA_EMBEDDED_MCP_KEY set.');
+  throw new Error('Use encrypt|decrypt INPUT OUTPUT with CHIIKAWIZATOR_ARTIFACT_KEY set.');
 const magic = Buffer.from('CHIIKAWA1');
 if (operation === 'encrypt') {
   const salt = randomBytes(16), iv = randomBytes(12);

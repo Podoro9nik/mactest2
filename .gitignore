@@ -23,4 +23,6 @@ native/android/local.properties
 *.secret.json
 .hallmark/renders/
 native/verification/
+native/ui-dist/
+native/ui/tests/artifacts/
 native/encrypted-artifacts/

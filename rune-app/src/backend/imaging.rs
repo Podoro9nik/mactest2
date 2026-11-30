@@ -6,9 +6,9 @@ use image::{
 use std::io::Cursor;
 
 pub const MAX_BYTES: usize = 35 * 1024 * 1024;
-// Elyum rejects JSON request bodies over 4 MiB. Leave room for base64's
-// 4/3 expansion and the JSON-RPC envelope, not just the compressed file.
-pub const MAX_ELYUM_IMAGE_BYTES: usize = 2_900_000;
+// Keep ten inline references bounded even for noisy source photographs.
+// The limit is below Polza's per-image limit and includes no upscaling promise.
+pub const MAX_REFERENCE_IMAGE_BYTES: usize = 2_900_000;
 
 pub fn decode(bytes: &[u8]) -> AppResult<DynamicImage> {
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
@@ -85,7 +85,7 @@ pub fn prepare_bytes(bytes: &[u8]) -> AppResult<String> {
         image = image.thumbnail(2048, 2048);
     }
     let lossless = png_bytes(&image)?;
-    if lossless.len() <= MAX_ELYUM_IMAGE_BYTES {
+    if lossless.len() <= MAX_REFERENCE_IMAGE_BYTES {
         return Ok(data_url(&lossless));
     }
     loop {
@@ -94,7 +94,7 @@ pub fn prepare_bytes(bytes: &[u8]) -> AppResult<String> {
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, quality)
                 .encode_image(&image)
                 .map_err(|_| "image_invalid")?;
-            if encoded.len() <= MAX_ELYUM_IMAGE_BYTES {
+            if encoded.len() <= MAX_REFERENCE_IMAGE_BYTES {
                 return Ok(format!(
                     "data:image/jpeg;base64,{}",
                     STANDARD.encode(encoded)

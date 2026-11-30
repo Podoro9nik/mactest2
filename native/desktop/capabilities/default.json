@@ -3,5 +3,5 @@
   "identifier": "main-window",
   "description": "Local application window; external pages receive no IPC access.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-start-dragging"]
 }

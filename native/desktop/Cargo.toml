@@ -1,6 +1,6 @@
 [package]
 name = "chiikawizator"
-version = "3.0.1"
+version = "5.0.0"
 edition = "2021"
 rust-version = "1.88"
 description = "A native Chiikawa image studio"
@@ -12,6 +12,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+aes-gcm = "0.10"
+zeroize = "1"
 
 [dependencies]
 tauri = { version = "2", features = [] }
@@ -27,11 +29,22 @@ url = "2"
 rfd = "0.15"
 webbrowser = "1"
 tempfile = "3"
-color_quant = "1"
+fs2 = "0.4"
+directories = "6"
+aes-gcm = "0.10"
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWindow", "NSView", "NSColor", "objc2-quartz-core"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer"] }
 
 [profile.release]
-lto = "thin"
-codegen-units = 1
+lto = false
+codegen-units = 16
 strip = true
 opt-level = "s"
 
